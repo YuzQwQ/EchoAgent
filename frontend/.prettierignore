@@ -1,0 +1,4 @@
+renderer/
+dist*/
+assets/
+node_modules/

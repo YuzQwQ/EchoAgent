@@ -118,8 +118,6 @@
     </div>
 
     <script>
-        const { ipcRenderer } = require('electron');
-
         const motionList = document.getElementById('motion-list');
 
         // 动作描述映射
@@ -137,7 +135,7 @@
         };
 
         // 接收动作数据
-        ipcRenderer.on('init-motions', (event, motions) => {
+        window.echoDesktop.onInitMotions((motions) => {
             renderMotions(motions);
         });
 
@@ -188,7 +186,7 @@
                     
                     btn.addEventListener('click', () => {
                         // 发送播放指令
-                        ipcRenderer.send('trigger-motion', { group, index, name: displayName });
+                        window.echoDesktop.triggerMotion({ group, index, name: displayName });
                     });
                     
                     grid.appendChild(btn);

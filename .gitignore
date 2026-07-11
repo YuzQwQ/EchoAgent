@@ -23,6 +23,8 @@ frontend/dist/
 frontend/dist-bridge*/
 frontend/dist-launcher*/
 frontend/*release*/
+frontend/renderer/
+output/
 *.exe
 *.asar
 *.blockmap

@@ -1,0 +1,37 @@
+:root {
+  color-scheme: light;
+  --font-sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-mono: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  --color-canvas: #f4f5f6;
+  --color-surface: #ffffff;
+  --color-surface-soft: #f8f9fa;
+  --color-surface-raised: rgba(255, 255, 255, 0.9);
+  --color-text: #202326;
+  --color-text-muted: #6c737a;
+  --color-text-faint: #949aa0;
+  --color-border: #dde0e3;
+  --color-border-strong: #c9cdd1;
+  --color-brand: #d95145;
+  --color-brand-hover: #bf4137;
+  --color-brand-soft: #fbe9e7;
+  --color-success: #237a50;
+  --color-success-soft: #e8f5ee;
+  --color-warning: #9a650a;
+  --color-warning-soft: #fff5dc;
+  --color-error: #b53b3b;
+  --color-error-soft: #fbeaea;
+  --color-info: #376a8c;
+  --color-info-soft: #eaf2f7;
+  --shadow-dialog: 0 22px 70px rgba(26, 30, 34, 0.22);
+  --shadow-float: 0 12px 36px rgba(28, 32, 36, 0.14);
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --duration-fast: 120ms;
+  --duration-normal: 180ms;
+}

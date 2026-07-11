@@ -1,16 +1,23 @@
 {
   "name": "echo-desktop",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "main": "main.js",
   "scripts": {
+    "dev": "vite",
+    "build:renderer": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "lint": "eslint src --max-warnings=0",
+    "format:check": "prettier --check \"src/**/*.{ts,vue,css}\"",
+    "test": "vitest run",
+    "test:electron": "node tests/electron-smoke.mjs",
     "start": "npm run start:desktop",
-    "start:desktop": "set ELECTRON_RUN_AS_NODE=& electron .",
-    "start:launcher": "set ELECTRON_RUN_AS_NODE=& electron main_launcher.js",
-    "start:bridge": "set ELECTRON_RUN_AS_NODE=& electron main_bridge.js",
+    "start:desktop": "npm run build:renderer && set ELECTRON_RUN_AS_NODE=& electron .",
+    "start:launcher": "npm run build:renderer && set ELECTRON_RUN_AS_NODE=& electron main_launcher.js",
+    "start:bridge": "npm run build:renderer && set ELECTRON_RUN_AS_NODE=& electron main_bridge.js",
     "dist": "npm run dist:desktop",
-    "dist:desktop": "electron-builder",
-    "dist:launcher": "electron-builder --config electron-builder.launcher.json",
-    "dist:bridge": "electron-builder --config electron-builder.bridge.json"
+    "dist:desktop": "npm run build:renderer && electron-builder",
+    "dist:launcher": "npm run build:renderer && electron-builder --config electron-builder.launcher.json",
+    "dist:bridge": "npm run build:renderer && electron-builder --config electron-builder.bridge.json"
   },
   "build": {
     "appId": "com.echo.desktop",
@@ -27,8 +34,25 @@
   "author": "",
   "license": "ISC",
   "description": "Echo AI Desktop Client",
+  "dependencies": {
+    "@vueuse/core": "^14.1.0",
+    "lucide-vue-next": "^0.468.0",
+    "pinia": "^3.0.4",
+    "vue": "^3.5.26"
+  },
   "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.2",
     "electron": "^39.2.7",
-    "electron-builder": "^26.4.0"
+    "electron-builder": "^26.4.0",
+    "eslint": "^9.39.2",
+    "eslint-plugin-vue": "^10.6.2",
+    "jsdom": "^26.1.0",
+    "prettier": "^3.8.1",
+    "playwright": "^1.58.2",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.54.0",
+    "vite": "^7.3.1",
+    "vitest": "^4.0.16",
+    "vue-tsc": "^3.1.8"
   }
 }

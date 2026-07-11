@@ -1,0 +1,113 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+import {
+  Clipboard,
+  MessageSquareText,
+  PanelRightOpen,
+  Settings,
+  Terminal,
+  Trash2,
+  Wrench,
+} from "lucide-vue-next";
+import ComposerBox from "../shared/ComposerBox.vue";
+import ConnectionBadge from "../shared/ConnectionBadge.vue";
+import ConversationView from "./ConversationView.vue";
+import ToolActivity from "./ToolActivity.vue";
+import TracePanel from "./TracePanel.vue";
+import { useRuntimeStore } from "../../stores/runtime";
+import { useSessionStore } from "../../stores/session";
+import { useTraceStore } from "../../stores/trace";
+
+type View = "conversation" | "tools" | "trace";
+const runtime = useRuntimeStore();
+const session = useSessionStore();
+const trace = useTraceStore();
+const view = ref<View>("conversation");
+const title = computed(
+  () =>
+    ({ conversation: "当前会话", tools: "工具活动", trace: "运行日志" })[
+      view.value
+    ],
+);
+async function copyTurn(): Promise<void> {
+  const text = session.currentTurnText();
+  if (text) await navigator.clipboard.writeText(text);
+}
+function openSettings(): void {
+  window.dispatchEvent(new Event("echo-open-settings"));
+}
+</script>
+
+<template>
+  <section class="workbench-view">
+    <header class="workbench-titlebar drag-region">
+      <div class="workbench-brand">
+        <span class="brand-mark">E</span>
+        <div><strong>Echo</strong><small>工作台</small></div>
+      </div>
+      <div class="workbench-heading">
+        <strong>{{ title }}</strong
+        ><ConnectionBadge />
+      </div>
+      <button
+        class="titlebar-command no-drag"
+        type="button"
+        @click="runtime.setMode('daily')"
+      >
+        <PanelRightOpen :size="17" /><span>返回日常模式</span>
+      </button>
+    </header>
+
+    <div class="workbench-layout">
+      <aside class="workbench-sidebar">
+        <nav>
+          <button
+            :class="{ active: view === 'conversation' }"
+            @click="view = 'conversation'"
+          >
+            <MessageSquareText :size="18" /><span>会话</span>
+          </button>
+          <button :class="{ active: view === 'tools' }" @click="view = 'tools'">
+            <Wrench :size="18" /><span>工具活动</span>
+          </button>
+          <button :class="{ active: view === 'trace' }" @click="view = 'trace'">
+            <Terminal :size="18" /><span>运行日志</span
+            ><b v-if="trace.events.length">{{
+              Math.min(trace.events.length, 99)
+            }}</b>
+          </button>
+        </nav>
+        <div class="sidebar-footer">
+          <button @click="openSettings">
+            <Settings :size="18" /><span>设置</span>
+          </button>
+        </div>
+      </aside>
+
+      <main class="workbench-main">
+        <header v-if="view !== 'trace'" class="view-toolbar">
+          <div>
+            <strong>{{ title }}</strong
+            ><span v-if="view === 'conversation'"
+              >{{ session.messages.length }} 条消息</span
+            >
+          </div>
+          <div v-if="view === 'conversation'" class="toolbar-actions">
+            <button title="复制本轮" @click="copyTurn">
+              <Clipboard :size="16" />
+            </button>
+            <button title="清空显示历史" @click="session.clear">
+              <Trash2 :size="16" />
+            </button>
+          </div>
+        </header>
+        <ConversationView v-if="view === 'conversation'" />
+        <ToolActivity v-else-if="view === 'tools'" />
+        <TracePanel v-else />
+        <footer v-if="view !== 'trace'" class="workbench-composer">
+          <ComposerBox placeholder="输入消息，Enter 发送，Shift+Enter 换行" />
+        </footer>
+      </main>
+    </div>
+  </section>
+</template>

@@ -1,4 +1,5 @@
 const { app, BrowserWindow, screen, ipcMain, desktopCapturer, dialog } = require('electron');
+const path = require('path');
 
 let mainWindow = null;
 let motionWindow = null;
@@ -11,6 +12,24 @@ const SHELL_SIZES = {
     daily: { width: 380, height: 600 },
     workbench: { width: 960, height: 720 },
 };
+
+async function restoreExactBounds(window, target) {
+    let requested = { ...target };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+        window.setBounds(requested, false);
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        const actual = window.getBounds();
+        if (actual.x === target.x && actual.y === target.y && actual.width === target.width && actual.height === target.height) {
+            return;
+        }
+        requested = {
+            x: requested.x + target.x - actual.x,
+            y: requested.y + target.y - actual.y,
+            width: requested.width + target.width - actual.width,
+            height: requested.height + target.height - actual.height,
+        };
+    }
+}
 
 function startGlobalMousePolling() {
     if (mousePollInterval) {
@@ -61,6 +80,12 @@ function installIpcHandlers() {
         }
     });
 
+    ipcMain.on('close-app', () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.close();
+        }
+    });
+
     ipcMain.handle('select-workspace-directory', async () => {
         try {
             const result = await dialog.showOpenDialog(mainWindow || undefined, {
@@ -92,7 +117,7 @@ function installIpcHandlers() {
         }
         if (mode === 'daily') {
             if (dailyBoundsBeforeWorkbench) {
-                mainWindow.setBounds(dailyBoundsBeforeWorkbench, true);
+                await restoreExactBounds(mainWindow, dailyBoundsBeforeWorkbench);
                 dailyBoundsBeforeWorkbench = null;
             } else {
                 mainWindow.setSize(SHELL_SIZES.daily.width, SHELL_SIZES.daily.height, true);
@@ -122,12 +147,13 @@ function installIpcHandlers() {
             autoHideMenuBar: true,
             resizable: true,
             webPreferences: {
-                nodeIntegration: true,
-                contextIsolation: false,
+                preload: path.join(__dirname, 'preload.js'),
+                nodeIntegration: false,
+                contextIsolation: true,
             },
         });
 
-        traceWindow.loadFile('trace-window.html');
+        traceWindow.loadFile(path.join(__dirname, 'renderer', 'trace-window.html'));
         traceWindow.webContents.on('did-finish-load', () => {
             if (mainWindow && !mainWindow.isDestroyed()) {
                 mainWindow.webContents.send('trace-window-ready');
@@ -173,8 +199,9 @@ function installIpcHandlers() {
             title: 'Echo Motion',
             autoHideMenuBar: true,
             webPreferences: {
-                nodeIntegration: true,
-                contextIsolation: false,
+                preload: path.join(__dirname, 'preload.js'),
+                nodeIntegration: false,
+                contextIsolation: true,
             },
         });
 
@@ -208,16 +235,16 @@ function createWindow({ mode = 'desktop', defaultServerAddress = '', showDevTool
         fullscreenable: false,
         maximizable: false,
         webPreferences: {
-            nodeIntegration: true,
-            contextIsolation: false,
-            webSecurity: false,
+            preload: path.join(__dirname, 'preload.js'),
+            nodeIntegration: false,
+            contextIsolation: true,
             backgroundThrottling: false,
         },
     });
 
     mainWindow.setAlwaysOnTop(true, 'screen-saver');
     mainWindow.setMenu(null);
-    mainWindow.loadFile('index.html', {
+    mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'), {
         query: {
             mode,
             server: defaultServerAddress || '',
@@ -240,6 +267,7 @@ function createWindow({ mode = 'desktop', defaultServerAddress = '', showDevTool
             traceWindow.close();
         }
     });
+
 }
 
 function bootEchoShell({ mode = 'desktop', defaultServerAddress = '', showDevTools = false } = {}) {
