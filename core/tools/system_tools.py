@@ -619,18 +619,30 @@ class ObserveWindowTool(BaseTool):
 
         try:
             from core.vision_service import VisionService
+            from core.observer import ObservationRequest, ObserverPipeline
 
             with open(screenshot_path, "rb") as image_file:
                 image_bytes = image_file.read()
 
             vision = VisionService()
             game_context = {"name": context_name} if observe_mode == "observer" else None
-            analysis = vision.analyze_image(
-                image_bytes,
-                "image/png",
-                mode=observe_mode,
-                game_context=game_context
+            pipeline = ObserverPipeline(vision_service=vision)
+            result, _ = pipeline.observe(
+                ObservationRequest(
+                    image_bytes=image_bytes,
+                    mime_type="image/png",
+                    mode=observe_mode,
+                    game_context=game_context or {"name": context_name},
+                    source_type="window",
+                    source_title=matched_title,
+                ),
+                apply_change_filter=False,
+                use_policy=False,
             )
+
+            if not result.ok:
+                return f"[observe_window failed] vision failed: {result.message}\nwindow: {matched_title}\nscreenshot: {screenshot_path}"
+            analysis = result.raw or result.description
 
             if not analysis:
                 return f"【窗口观察失败】视觉模型没有返回分析结果。\n窗口：{matched_title}\n截图路径：{screenshot_path}"

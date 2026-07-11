@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/write_version_dev_log.py\"",
+            "commandWindows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$root = (& git rev-parse --show-toplevel).Trim(); & python (Join-Path $root 'scripts/write_version_dev_log.py')\"",
+            "timeout": 30,
+            "statusMessage": "Checking for an Echo version development log"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "root": "D:\\develop\\ObsidianAgentVault",
+  "context_files": [
+    "wiki/hot.md",
+    "index.md"
+  ],
+  "readable_dirs": [
+    "wiki",
+    "plans",
+    "reviews",
+    "ideas"
+  ],
+  "readable_files": [
+    "index.md"
+  ],
+  "denied": [
+    ".raw",
+    ".agent",
+    ".agents",
+    ".agent_runs",
+    ".git",
+    ".obsidian",
+    "diary",
+    "ChatSlices"
+  ],
+  "max_results": 8,
+  "max_page_chars": 30000
+}

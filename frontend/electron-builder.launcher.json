@@ -24,6 +24,10 @@
       "to": "backend/config.py"
     },
     {
+      "from": "../config/vault.json",
+      "to": "backend/config/vault.json"
+    },
+    {
       "from": "../requirements.txt",
       "to": "backend/requirements.txt"
     },

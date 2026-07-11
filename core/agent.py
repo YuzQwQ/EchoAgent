@@ -49,6 +49,7 @@ class EchoAgent:
             ScreenshotWindowTool,
             ObserveWindowTool
         )
+        from core.tools.vault_tools import ReadVaultPageTool, SearchVaultTool
         self.tools.register(VisionCapabilityTool())
         self.tools.register(TTSCapabilityTool())
         self.tools.register(MemoryCapabilityTool())
@@ -64,6 +65,8 @@ class EchoAgent:
         self.tools.register(ListWindowsTool())
         self.tools.register(ScreenshotWindowTool())
         self.tools.register(ObserveWindowTool())
+        self.tools.register(SearchVaultTool())
+        self.tools.register(ReadVaultPageTool())
 
     def refresh_runtime_resources(self):
         """Rebuild workspace-bound resources after runtime config changes."""
@@ -527,6 +530,9 @@ class EchoAgent:
             "append_text_file：用于把新内容追加到 .txt 文件末尾；文件不存在时也可以创建。\n"
             "read_text_file：只用于读取或查看文件内容。\n"
             "不要用 read_text_file 代替 write_text_file 或 append_text_file；用户要求新增、加入、补充、追加内容时，应选择 append_text_file。\n"
+            "search_vault：用于在用户的本地知识库中查找候选页面；搜索结果只是定位信息，不是完整原文。\n"
+            "read_vault_page：用于读取 search_vault 返回的候选页面；回答知识库中的具体内容前，必须按需读取相关原文，并优先原样传递 path、heading 和 line_start。\n"
+            "不得把 search_vault 的 snippet 冒充已读取原文；搜索为空时说明未找到记录，不编造来源。\n"
             "如果缺少工具必需参数，返回普通文本询问用户，不要调用参数不完整的工具。"
         )
 
@@ -537,6 +543,9 @@ class EchoAgent:
             "不要逐字照搬工具返回的方括号状态标签，也不要像系统日志广播。"
             "成功时简短确认做了什么，必要时自然带上路径、文件名或读取到的内容；"
             "失败时说明失败原因或缺少什么参数。"
+            "如果使用了 read_vault_page，回复末尾必须列出 Vault 相对路径和读取到的 heading 作为来源；"
+            "明确区分笔记明确写了什么、哪些是基于笔记的推导、哪些是通用知识补充。"
+            "如果读取结果 truncated=true，要说明只核实了部分章节；如果读取失败，不要把搜索 snippet 当作原文。"
             "严禁声称工具结果之外的事情已经发生。"
         )
 
@@ -667,6 +676,45 @@ class EchoAgent:
         """
         处理观察模式下的图片（静默分析）
         """
+        from core.observer import ObservationRequest, ObserverPipeline
+
+        if game_context is None:
+            game_context = {"name": "Terraria"}
+
+        pipeline = ObserverPipeline(vision_service=self.vision)
+        result, decision = pipeline.observe(
+            ObservationRequest(
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                mode="observer",
+                game_context=game_context,
+                source_type="image",
+                source_title=game_context.get("name", "General"),
+            ),
+            observer_state=observer_state,
+            now_ts=current_time,
+            apply_change_filter=False,
+            use_policy=True,
+        )
+
+        if not result.ok:
+            print(f"Observer Error: {result.error_type} {result.message}")
+            return
+
+        if decision.action == "record":
+            self.add_observation_to_context(result.description)
+            return
+
+        if decision.action != "speak":
+            return
+
+        observe_input = (
+            f"【系统视觉观察】用户屏幕当前显示："
+            f"{result.description}。请用一句简短自然的话回应。"
+        )
+        yield from self.chat(observe_input, allow_behavior_memory=True, allow_l0=True)
+        return
+
         # 0. 获取视觉热启动上下文 (Previous Context)
         l0_items = self.memory.get_l0()
         previous_context = None
@@ -1032,10 +1080,36 @@ class EchoAgent:
             "list_windows": "list",
             "screenshot_window": "screenshot",
             "observe_window": "observe",
+            "search_vault": "search",
+            "read_vault_page": "read",
             "GetCurrentTime": "read",
             "ProjectHistory": "read",
         }
         return actions.get(tool_name, "execute")
+
+    def _structured_tool_result(self, result) -> Optional[Dict[str, Any]]:
+        if isinstance(result, dict):
+            return result
+        if not isinstance(result, str) or not result.strip().startswith("{"):
+            return None
+        try:
+            import json
+            payload = json.loads(result)
+        except (TypeError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _tool_result_status(self, result) -> tuple[bool, Optional[str]]:
+        payload = self._structured_tool_result(result)
+        if payload is not None and isinstance(payload.get("ok"), bool):
+            ok = payload["ok"]
+            error_type = str(payload.get("error_type") or "tool_failure") if not ok else None
+            return ok, error_type
+        ok = not (
+            isinstance(result, str)
+            and ("失败" in result or "澶辫触" in result or result.startswith("Error"))
+        )
+        return ok, None if ok else self._classify_tool_error(str(result))
 
     def _classify_tool_error(self, message: str) -> str:
         if "缺少" in message:
@@ -1068,6 +1142,20 @@ class EchoAgent:
                 preview = ""
         elif kwargs and "content" in kwargs:
             preview = str(kwargs.get("content") or "")
+        elif tool_name in {"search_vault", "read_vault_page"}:
+            payload = self._structured_tool_result(result)
+            if payload is not None and tool_name == "read_vault_page":
+                page = payload.get("page")
+                if isinstance(page, dict):
+                    preview = str(page.get("content") or "")
+            elif payload is not None:
+                results = payload.get("results")
+                if isinstance(results, list):
+                    preview = "\n".join(
+                        str(item.get("path"))
+                        for item in results[:8]
+                        if isinstance(item, dict) and item.get("path")
+                    )
         if preview is None:
             return None
         if len(preview) > 500:
@@ -1082,6 +1170,17 @@ class EchoAgent:
         ok: bool,
         error_type: Optional[str] = None
     ) -> Dict[str, Any]:
+        structured = self._structured_tool_result(result)
+        if structured is not None and isinstance(structured.get("ok"), bool):
+            payload = copy.deepcopy(structured)
+            payload["ok"] = ok
+            payload.setdefault("tool", tool_name)
+            payload.setdefault("action", self._tool_action(tool_name))
+            payload.setdefault("message", str(result))
+            if not ok:
+                payload.setdefault("error_type", error_type or self._classify_tool_error(str(result)))
+            return payload
+
         message = str(result)
         payload = {
             "ok": ok,
@@ -1242,8 +1341,7 @@ class EchoAgent:
                     else:
                         try:
                             result = tool_instance.execute(**kwargs)
-                            ok = not (isinstance(result, str) and ("失败" in result or result.startswith("Error")))
-                            error_type = None if ok else self._classify_tool_error(str(result))
+                            ok, error_type = self._tool_result_status(result)
                         except Exception as e:
                             result = f"执行 {function_name} 时出错：{str(e)}"
                             ok = False

@@ -7,6 +7,8 @@ from core.agent import EchoAgent
 from core.tts_service import TTSService
 from core.vision_service import VisionService
 from core.llm_service import LLMService
+from core import observer as observer_core
+from core.observer import ObservationRequest, ObserverPipeline
 from config import config, refresh_workspace_paths, save_runtime_config_values
 from openai import OpenAI
 import uvicorn
@@ -18,8 +20,6 @@ import os
 import secrets
 import speech_recognition as sr
 import io
-import cv2
-import numpy as np
 import time
 from datetime import datetime, timezone
 
@@ -227,179 +227,7 @@ def _transcribe_audio(audio_bytes: bytes) -> str:
         return result.text if hasattr(result, "text") else (result.get("text") if isinstance(result, dict) else "")
     raise ValueError(f"Unsupported STT provider: {provider}")
 
-class ObserverState:
-    """观察模式全局状态管理"""
-    def __init__(self):
-        self.last_speak_time = 0
-        self.last_soft_speak_time = 0
-        
-        # [Speech Budget] 说话预算池
-        # 允许短时间内 burst 输出，但长期受限
-        # 简化版：滑动窗口计数器
-        self.speak_history = [] # 记录过去 N 分钟的说话时间戳
-        self.BUDGET_WINDOW = 300 # 5分钟窗口
-        self.MAX_SPEAK_IN_WINDOW = 2 # 5分钟内最多主动说话 2 次
-        
-        # [Soft Context] 内部积累状态
-        self.soft_context = {
-            "current_activity": "",
-            "since": 0,
-            "last_update": 0,
-            "observation_count": 0
-        }
-        
-    def update_soft_context(self, description: str, current_time: float):
-        """
-        更新 Soft Context，积累观察状态
-        这里简单实现：更新时间戳和计数
-        """
-        # 简单的活性衰减检查
-        if current_time - self.soft_context["last_update"] > 600: # 10分钟无更新，重置
-            self.soft_context["current_activity"] = ""
-            self.soft_context["since"] = current_time
-            self.soft_context["observation_count"] = 0
-            
-        self.soft_context["last_update"] = current_time
-        self.soft_context["observation_count"] += 1
-        
-        if not self.soft_context["current_activity"]:
-            self.soft_context["current_activity"] = description
-            self.soft_context["since"] = current_time
-            
-    def check_speech_budget(self, current_time: float) -> bool:
-        """检查是否有说话余额"""
-        # 1. 清理过期记录
-        self.speak_history = [t for t in self.speak_history if current_time - t < self.BUDGET_WINDOW]
-        
-        # 2. 检查余额
-        if len(self.speak_history) >= self.MAX_SPEAK_IN_WINDOW:
-            print(f"[Observer] Budget exhausted: {len(self.speak_history)}/{self.MAX_SPEAK_IN_WINDOW} in {self.BUDGET_WINDOW}s")
-            return False
-        return True
-
-    def reset_cooldown(self):
-        """重置冷却时间，通常在用户主动交互时调用"""
-        self.last_speak_time = 0
-        self.last_soft_speak_time = 0
-        self.speak_history = []
-
-    def should_speak(self, category: str, current_time: float) -> bool:
-        if category == "IGNORE":
-            return False
-
-        if category == "NOTICE" or category == "SOFTSPEAK":
-            if not self.check_speech_budget(current_time):
-                return False
-
-            if category == "SOFTSPEAK":
-                import random
-                if random.random() < 0.10:
-                    return True
-            return False
-
-        if category == "SPEAK":
-            if not self.check_speech_budget(current_time):
-                return False
-            return True
-
-        return False
-
-    def record_speak(self, category: str, current_time: float):
-        self.speak_history.append(current_time)
-
-        if category == "SPEAK":
-            self.last_speak_time = current_time
-        elif category == "SOFTSPEAK":
-            self.last_soft_speak_time = current_time
-
-class ObserverChangeDetector:
-    def __init__(self):
-        self.prev_gray = None
-        self.stable_count = 0
-        self.last_trigger_time = 0
-        self.last_trigger_level = ""
-        self.sustained_start = 0
-        self.analysis_width = 160
-        self.analysis_height = 90
-        self.pixel_diff_threshold = 25
-        self.change_light = 0.003
-        self.change_medium = 0.01
-        self.change_strong = 0.03
-        self.stable_frames = 2
-        self.min_interval = 2.5
-        self.strong_min_interval = 0.8
-        self.debounce = 1.5
-        self.max_wait = 6.0
-
-    def _decode_gray(self, image_bytes: bytes):
-        arr = np.frombuffer(image_bytes, np.uint8)
-        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if frame is None:
-            return None
-        resized = cv2.resize(frame, (self.analysis_width, self.analysis_height), interpolation=cv2.INTER_AREA)
-        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
-        gray = cv2.GaussianBlur(gray, (5, 5), 0)
-        return gray
-
-    def _level(self, change_ratio: float) -> str:
-        if change_ratio >= self.change_strong:
-            return "strong"
-        if change_ratio >= self.change_medium:
-            return "medium"
-        if change_ratio >= self.change_light:
-            return "light"
-        return "idle"
-
-    def should_trigger(self, image_bytes: bytes, now_ts: float) -> bool:
-        gray = self._decode_gray(image_bytes)
-        if gray is None:
-            return True
-        if self.prev_gray is None:
-            self.prev_gray = gray
-            return False
-        diff = cv2.absdiff(gray, self.prev_gray)
-        self.prev_gray = gray
-        changed = np.count_nonzero(diff > self.pixel_diff_threshold)
-        change_ratio = changed / diff.size
-        level = self._level(change_ratio)
-
-        if level == "idle":
-            self.stable_count = 0
-            self.sustained_start = 0
-            return False
-
-        if not self.sustained_start:
-            self.sustained_start = now_ts
-
-        if level in ["medium", "strong"]:
-            self.stable_count += 1
-        else:
-            self.stable_count = 0
-
-        debounced = self.last_trigger_level == level and (now_ts - self.last_trigger_time) < self.debounce
-
-        if level == "strong" and (now_ts - self.last_trigger_time) >= self.strong_min_interval and not debounced:
-            self.last_trigger_level = level
-            self.last_trigger_time = now_ts
-            self.stable_count = 0
-            return True
-
-        if self.stable_count >= self.stable_frames and (now_ts - self.last_trigger_time) >= self.min_interval and not debounced:
-            self.last_trigger_level = level
-            self.last_trigger_time = now_ts
-            self.stable_count = 0
-            return True
-
-        if self.sustained_start and (now_ts - self.sustained_start) >= self.max_wait and (now_ts - self.last_trigger_time) >= self.min_interval:
-            self.last_trigger_level = level
-            self.last_trigger_time = now_ts
-            self.stable_count = 0
-            self.sustained_start = now_ts
-            return True
-
-        return False
-
-observer_state = ObserverState()
+observer_state = observer_core.ObserverState()
 
 def sanitize_text_for_tts(text: str) -> str:
     """
@@ -507,13 +335,121 @@ def _apply_runtime_config(update: RuntimeConfigUpdate):
 
     return changed
 
+
+def _decode_image_payload(image_data_str: str) -> tuple[bytes, str]:
+    mime_type = "image/jpeg"
+    if "base64," in image_data_str:
+        header, encoded = image_data_str.split("base64,", 1)
+        if "data:" in header and ";" in header:
+            mime_type = header.split("data:", 1)[1].split(";", 1)[0]
+        return base64.b64decode(encoded), mime_type
+    return base64.b64decode(image_data_str), mime_type
+
+
+def _normalize_observer_game_context(message_data: dict) -> dict:
+    game_context = message_data.get("game_context") or {"name": "General"}
+    if not isinstance(game_context, dict):
+        return {"name": "General"}
+    name = str(game_context.get("name") or "General").strip() or "General"
+    return {"name": name}
+
+
+def _build_observer_chat_input(result, decision) -> str:
+    if result.category == "SOFTSPEAK":
+        hint = "请用一句非常简短、自然、像陪在旁边一样的评论回应。"
+    else:
+        hint = "请根据这个视觉事件，用一句简短自然的话回应。"
+    return f"【系统视觉观察】用户屏幕当前显示：{result.description}。{hint}"
+
+
+async def _process_observer_payload(
+    websocket: WebSocket,
+    message_data: dict,
+    image_bytes: bytes,
+    mime_type: str,
+    change_detector,
+):
+    game_context = _normalize_observer_game_context(message_data)
+    source_type = "auto_observe" if message_data.get("type") == "auto_observe" else "screen"
+    source_title = game_context.get("name", "General")
+
+    pipeline = ObserverPipeline(
+        vision_service=vision_service,
+        change_detector=change_detector,
+    )
+    result, decision = pipeline.observe(
+        ObservationRequest(
+            image_bytes=image_bytes,
+            mime_type=mime_type,
+            mode="observer",
+            game_context=game_context,
+            source_type=source_type,
+            source_title=source_title,
+        ),
+        observer_state=observer_state,
+        now_ts=time.time(),
+        apply_change_filter=True,
+        use_policy=True,
+    )
+
+    if result.skipped:
+        return None
+
+    if not result.ok:
+        print(f"[Observer] Error: {result.error_type} {result.message}")
+        await websocket.send_json(_runtime_trace_event(
+            "observer_error",
+            level="error",
+            message=result.message,
+            source_type=result.source_type,
+            source_title=result.source_title,
+            error_type=result.error_type or "observer_error",
+        ))
+        return None
+
+    print(f"[Observer] Category: {result.category}, Desc: {result.description}")
+    await websocket.send_json(_runtime_trace_event(
+        "observer_result",
+        message=result.message,
+        category=result.category,
+        decision=decision.action,
+        source_type=result.source_type,
+        source_title=result.source_title,
+        content_preview=result.description,
+    ))
+
+    if decision.action == "speak":
+        print(f"[Observer] Triggering Echo response ({result.category})...")
+        await websocket.send_json(_runtime_trace_event(
+            "observer_speak",
+            message=decision.message,
+            category=result.category,
+            source_type=result.source_type,
+            source_title=result.source_title,
+        ))
+        return _build_observer_chat_input(result, decision)
+
+    if decision.action == "record":
+        agent.add_observation_to_context(result.description)
+        print(f"[Observer] Silent observation recorded (Category: {result.category})")
+        await websocket.send_json(_runtime_trace_event(
+            "observer_record",
+            message=decision.message,
+            category=result.category,
+            source_type=result.source_type,
+            source_title=result.source_title,
+            content_preview=result.description,
+        ))
+
+    return None
+
 @app.websocket("/ws/chat")
 async def websocket_endpoint(websocket: WebSocket):
     if not await _require_websocket_access(websocket):
         return
     await websocket.accept()
     print("WebSocket connected")
-    change_detector = ObserverChangeDetector()
+    change_detector = observer_core.ObserverChangeDetector()
     
     try:
         while True:
@@ -536,105 +472,37 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.send_json(pending_trace_events.pop(0))
 
             # 用户主动交互，重置冷却时间
-            if msg_type in ["text", "audio", "image"]:
+            is_observer_image = msg_type == "image" and message_data.get("mode") == "observer"
+            if msg_type in ["text", "audio"] or (msg_type == "image" and not is_observer_image):
                 observer_state.reset_cooldown()
 
             # 处理自动观察 (Auto Observe)
             if msg_type == "auto_observe":
                 try:
-                    image_data_str = message_data.get("content", "")
-                    if "base64," in image_data_str:
-                         _, encoded = image_data_str.split("base64,", 1)
-                         image_bytes = base64.b64decode(encoded)
-                    else:
-                         image_bytes = base64.b64decode(image_data_str)
-                    
-                    current_ts = time.time()
-                    if not change_detector.should_trigger(image_bytes, current_ts):
-                        continue
-
-                    # 1. 调用 Vision Service 分析 (Mode=observer)
-                    # 这里的 analyze_image 现在返回 JSON 字符串
-                    analysis_result_json = vision_service.analyze_image(image_bytes, mode="observer")
-                    
-                    try:
-                        # 尝试解析 JSON
-                        # 有时候 LLM 即使被要求返回 JSON，也可能带 Markdown 代码块，需清洗
-                        clean_json = analysis_result_json.replace("```json", "").replace("```", "").strip()
-                        analysis_data = json.loads(clean_json)
-                        
-                        description = analysis_data.get("description", "")
-                        category = analysis_data.get("category", "IGNORE")
-                        
-                        print(f"[Observer] Category: {category}, Desc: {description}")
-                        await websocket.send_json(_runtime_trace_event(
-                            "observer_result",
-                            message=f"Observer classified frame as {category}",
-                            category=category,
-                            content_preview=description,
-                        ))
-                        
-                        # 2. 决策逻辑
-                        # [Refactor] 更新 Soft Context (始终执行)
-                        observer_state.update_soft_context(description, current_ts)
-                        
-                        should_speak = observer_state.should_speak(category, current_ts)
-                        
-                        if should_speak:
-                            # 触发主动回复
-                            print(f"[Observer] Triggering Echo response ({category})...")
-                            await websocket.send_json(_runtime_trace_event(
-                                "observer_speak",
-                                message=f"Observer triggered Echo response ({category})",
-                                category=category,
-                            ))
-                            observer_state.record_speak(category, current_ts)
-                            
-                            # 构造观察模式的输入
-                            interaction_hint = ""
-                            if category == "SOFTSPEAK":
-                                # Level 1.5: 轻度共鸣 (提示 Agent 简短一点)
-                                # [优化] 增加随机指令，避免每次都说类似的话
-                                import random
-                                hints = [
-                                    "（请进行极简短的互动，表示你在陪着我，不要长篇大论）",
-                                    "（请用好奇的语气问我在做什么，只说一句话）",
-                                    "（请用慵懒的语气评价一下当前的画面，简短点）",
-                                    "（如果不感兴趣，就简单哼一声或者发个语气词）"
-                                ]
-                                interaction_hint = random.choice(hints)
-                            else:
-                                # Level 2: 重点吐槽 (SPEAK)
-                                interaction_hint = "（请根据画面内容进行吐槽或情绪共鸣，语气自然一点）"
-                            
-                            # 将观察结果封装为特殊的文本输入
-                            observe_input = f"【系统视觉观察】用户屏幕当前显示：{description}。{interaction_hint}"
-                            
-                            # 借用 text 类型的处理流程
-                            user_input = observe_input
-                            msg_type = "text" # 转入通用回复流程
-                            
-                            # 开启记忆关联，确保“逻辑”一致性
-                            allow_behavior_memory = True 
-                            allow_l0 = True # 允许访问短期观察记录
-                            
-                        else:
-                            if category != "IGNORE":
-                                # 存入 L0，作为 Perceptual Context 的来源
-                                agent.add_observation_to_context(description)
-                                print(f"[Observer] Silent observation recorded (Category: {category})")
-                                await websocket.send_json(_runtime_trace_event(
-                                    "observer_record",
-                                    message=f"Observer recorded silent observation ({category})",
-                                    category=category,
-                                    content_preview=description,
-                                ))
-                            
-                            continue # 不触发回复
-
-                    except json.JSONDecodeError:
-                        print(f"[Observer] JSON Parse Error: {analysis_result_json}")
-                        continue
+                    image_bytes, mime_type = _decode_image_payload(message_data.get("content", ""))
+                    observe_input = await _process_observer_payload(
+                        websocket,
+                        message_data,
+                        image_bytes,
+                        mime_type,
+                        change_detector,
+                    )
+                    if observe_input:
+                        for chunk in agent.chat(observe_input, allow_behavior_memory=True, allow_l0=True, event_sink=queue_trace_event):
+                            await flush_trace_events()
+                            await websocket.send_json({
+                                "type": "chunk",
+                                "content": chunk,
+                                "is_final": False
+                            })
+                            await asyncio.sleep(0.01)
+                        await flush_trace_events()
+                        await websocket.send_json({
+                            "type": "done",
+                            "content": "",
+                            "is_final": True
+                        })
+                    continue
 
                 except Exception as e:
                     print(f"[Observer] Error: {str(e)}")
@@ -740,84 +608,30 @@ async def websocket_endpoint(websocket: WebSocket):
                     
                     # [Observer Mode Logic]
                     if mode == "observer":
-                        # 观察模式：静默分析，决定是否说话
-                        current_time = asyncio.get_running_loop().time()
-                        
-                        game_context = message_data.get("game_context", {"name": "General"})
-                        
-                        # 1. 调用 Vision Service 分析 (Mode=observer)
-                        # 注意：我们这里不进行前置冷却检查，而是先分析，再决策
-                        # 这样可以保证 Soft Context 一直被更新
-                        
-                        if not change_detector.should_trigger(image_bytes, time.time()):
-                            continue
-
-                        analysis_result_json = vision_service.analyze_image(image_bytes, mode="observer", game_context=game_context)
-                        
-                        try:
-                            clean_json = analysis_result_json.replace("```json", "").replace("```", "").strip()
-                            analysis_data = json.loads(clean_json)
-                            description = analysis_data.get("description", "")
-                            category = analysis_data.get("category", "IGNORE")
-                            
-                            print(f"[Observer Legacy] Category: {category}, Desc: {description}")
-                            await websocket.send_json(_runtime_trace_event(
-                                "observer_result",
-                                message=f"Observer classified frame as {category}",
-                                category=category,
-                                content_preview=description,
-                            ))
-                            
-                            # 决策逻辑
-                            current_ts = time.time()
-                            observer_state.update_soft_context(description, current_ts)
-                            should_speak = observer_state.should_speak(category, current_ts)
-                            
-                            if should_speak:
-                                observer_state.record_speak(category, current_ts)
-                                await websocket.send_json(_runtime_trace_event(
-                                    "observer_speak",
-                                    message=f"Observer triggered Echo response ({category})",
-                                    category=category,
-                                ))
-                                
-                                # 构造输入
-                                hints = [
-                                    "（请进行极简短的互动，表示你在陪着我，不要长篇大论）",
-                                    "（请用好奇的语气问我在做什么，只说一句话）"
-                                ]
-                                import random
-                                interaction_hint = random.choice(hints) if category == "SOFTSPEAK" else "（请根据画面内容进行吐槽或情绪共鸣，语气自然一点）"
-                                
-                                observe_input = f"【系统视觉观察】用户屏幕当前显示：{description}。{interaction_hint}"
-                                
-                                # 借用 agent.chat 生成回复
-                                full_response = ""
-                                for chunk in agent.chat(observe_input, allow_behavior_memory=True, allow_l0=True, event_sink=queue_trace_event):
-                                    full_response += chunk
-                                    await flush_trace_events()
-                                    await websocket.send_json({
-                                        "type": "chunk",
-                                        "content": chunk,
-                                        "is_final": False
-                                    })
-                                    await asyncio.sleep(0.01)
+                        observe_input = await _process_observer_payload(
+                            websocket,
+                            message_data,
+                            image_bytes,
+                            mime_type,
+                            change_detector,
+                        )
+                        if observe_input:
+                            for chunk in agent.chat(observe_input, allow_behavior_memory=True, allow_l0=True, event_sink=queue_trace_event):
                                 await flush_trace_events()
-                            else:
-                                if category != "IGNORE":
-                                    agent.add_observation_to_context(description)
-                                    print(f"[Observer Legacy] Silent observation recorded (Category: {category})")
-                                    await websocket.send_json(_runtime_trace_event(
-                                        "observer_record",
-                                        message=f"Observer recorded silent observation ({category})",
-                                        category=category,
-                                        content_preview=description,
-                                    ))
-                                continue
-                                
-                        except Exception as e:
-                            print(f"[Observer Legacy] Error: {str(e)}")
-                            continue
+                                await websocket.send_json({
+                                    "type": "chunk",
+                                    "content": chunk,
+                                    "is_final": False
+                                })
+                                await asyncio.sleep(0.01)
+                            await flush_trace_events()
+                            await websocket.send_json({
+                                "type": "done",
+                                "content": "",
+                                "is_final": True
+                            })
+                        continue
+
                             
                     else:
                         # 手动模式：总是回复
