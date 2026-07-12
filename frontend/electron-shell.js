@@ -112,7 +112,10 @@ function installIpcHandlers() {
                 dailyBoundsBeforeWorkbench = mainWindow.getBounds();
             }
             mainWindow.setAlwaysOnTop(false);
+            mainWindow.setSkipTaskbar(false);
             mainWindow.setSize(size.width, size.height, true);
+            mainWindow.show();
+            mainWindow.focus();
             return true;
         }
         if (mode === 'daily') {
@@ -228,7 +231,6 @@ function createWindow({ mode = 'desktop', defaultServerAddress = '', showDevTool
         frame: false,
         transparent: true,
         alwaysOnTop: true,
-        type: 'toolbar',
         hasShadow: false,
         resizable: true,
         skipTaskbar: false,

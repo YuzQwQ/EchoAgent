@@ -21,11 +21,31 @@ try {
   assert.ok(await page.locator('canvas').count(), 'Live2D canvas should exist');
   await page.screenshot({ path: path.join(outputDir, 'daily.png') });
 
+  const toolbar = page.locator('.daily-toolbar');
+  await page.waitForTimeout(1_600);
+  await expectClass(toolbar, 'is-visible', false);
+  const rendererSize = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+  await page.mouse.move(rendererSize.width / 2, rendererSize.height - 20);
+  await expectClass(toolbar, 'is-visible', true);
+
   await page.getByTitle('打开工作台').click();
   await page.waitForSelector('.workbench-view');
   await page.waitForTimeout(500);
   const workbenchBounds = await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getBounds());
   assert.ok(workbenchBounds.width >= 960 && workbenchBounds.height >= 720);
+  const workbenchWindowState = await app.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    return {
+      visible: window.isVisible(),
+      focusable: window.isFocusable(),
+      focused: window.isFocused(),
+    };
+  });
+  assert.deepEqual(workbenchWindowState, {
+    visible: true,
+    focusable: true,
+    focused: true,
+  });
   await page.screenshot({ path: path.join(outputDir, 'workbench.png') });
 
   await page.getByText('返回日常模式').click();
@@ -47,4 +67,14 @@ try {
   console.log(`Electron smoke passed: daily ${dailyBounds.width}x${dailyBounds.height}, workbench ${workbenchBounds.width}x${workbenchBounds.height}`);
 } finally {
   await app.close();
+}
+
+async function expectClass(locator, className, expected) {
+  await locator.waitFor();
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    if ((await locator.evaluate((element, name) => element.classList.contains(name), className)) === expected) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail(`Expected .${className} to be ${expected ? 'present' : 'absent'}`);
 }

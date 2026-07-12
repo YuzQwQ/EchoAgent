@@ -108,8 +108,10 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="echo-shell" :class="`is-${runtime.mode}`">
-    <DailyView v-if="runtime.mode === 'daily'" />
-    <WorkbenchView v-else />
+    <Transition name="shell-mode" mode="out-in">
+      <DailyView v-if="runtime.mode === 'daily'" key="daily" />
+      <WorkbenchView v-else key="workbench" />
+    </Transition>
     <SettingsDialog />
   </main>
 </template>

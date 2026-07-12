@@ -41,6 +41,20 @@ select,
   width: 100%;
   height: 100%;
 }
+.shell-mode-enter-active,
+.shell-mode-leave-active {
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease;
+}
+.shell-mode-enter-from {
+  opacity: 0;
+  transform: translateY(6px) scale(0.995);
+}
+.shell-mode-leave-to {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.998);
+}
 
 .brand-mark {
   display: grid;
@@ -105,6 +119,12 @@ select,
   justify-content: space-between;
   padding: 14px 16px;
 }
+.daily-drag-region .daily-brand {
+  animation: daily-header-in 360ms ease-out both;
+}
+.daily-drag-region .connection-badge {
+  animation: daily-header-in 360ms 70ms ease-out both;
+}
 .daily-brand {
   display: flex;
   align-items: center;
@@ -116,6 +136,8 @@ select,
 .live2d-stage {
   position: absolute;
   inset: 0;
+  transform-origin: 50% 70%;
+  animation: live2d-stage-in 520ms cubic-bezier(0.22, 0.8, 0.25, 1) both;
 }
 .live2d-stage canvas {
   width: 100%;
@@ -130,22 +152,93 @@ select,
   bottom: 12px;
   display: grid;
   gap: 8px;
+  pointer-events: none;
+}
+.daily-bottom > * {
+  pointer-events: auto;
+}
+.daily-menu-hotzone {
+  position: absolute;
+  z-index: 5;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 130px;
+}
+.user-message-surface {
+  justify-self: end;
+  width: fit-content;
+  max-width: 86%;
+  max-height: 0;
+  overflow: hidden;
+  padding: 0 12px;
+  border: 0 solid transparent;
+  border-radius: var(--radius-md);
+  background: rgba(32, 35, 38, 0.86);
+  color: #fff;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  opacity: 0;
+  transform: translateY(8px);
+  transition:
+    max-height var(--duration-normal),
+    padding var(--duration-normal),
+    border-width var(--duration-normal),
+    opacity var(--duration-normal),
+    transform var(--duration-normal);
+}
+.user-message-surface.is-visible {
+  max-height: 84px;
+  overflow-y: auto;
+  padding: 9px 12px;
+  border-width: 1px;
+  border-color: rgba(255, 255, 255, 0.28);
+  opacity: 1;
+  transform: translateY(0);
 }
 .subtitle-surface {
-  min-height: 44px;
-  max-height: 100px;
+  min-height: 0;
+  max-height: 0;
   overflow-y: auto;
-  padding: 11px 14px;
-  border: 1px solid rgba(255, 255, 255, 0.78);
+  padding: 0 14px;
+  border: 0 solid transparent;
   border-radius: var(--radius-md);
   background: rgba(255, 255, 255, 0.78);
   backdrop-filter: blur(18px) saturate(1.1);
   box-shadow: 0 8px 28px rgba(30, 36, 40, 0.1);
   line-height: 1.55;
   white-space: pre-wrap;
+  opacity: 0;
+  transform: translateY(10px);
+  transition:
+    min-height var(--duration-normal),
+    max-height var(--duration-normal),
+    padding var(--duration-normal),
+    border-width var(--duration-normal),
+    opacity var(--duration-normal),
+    transform var(--duration-normal);
+}
+.subtitle-surface.is-visible {
+  min-height: 44px;
+  max-height: 100px;
+  padding: 11px 14px;
+  border-width: 1px;
+  border-color: rgba(255, 255, 255, 0.78);
+  opacity: 1;
+  transform: translateY(0);
 }
 .subtitle-surface.speaking {
   border-color: rgba(217, 81, 69, 0.32);
+}
+.speech-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  margin-left: 3px;
+  vertical-align: -2px;
+  background: var(--color-brand);
+  animation: blink 0.8s steps(1) infinite;
 }
 .daily-toolbar {
   display: flex;
@@ -159,6 +252,54 @@ select,
   background: rgba(250, 251, 251, 0.83);
   backdrop-filter: blur(20px);
   box-shadow: var(--shadow-float);
+  opacity: 0;
+  transform: translateY(14px);
+  pointer-events: none;
+  transition:
+    min-height var(--duration-normal),
+    max-height var(--duration-normal),
+    padding var(--duration-normal),
+    border-color var(--duration-normal),
+    opacity var(--duration-normal),
+    transform var(--duration-normal);
+}
+.daily-toolbar:not(.is-visible) {
+  min-height: 0;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  overflow: hidden;
+  border-color: transparent;
+}
+.daily-toolbar.is-visible {
+  max-height: 46px;
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+.daily-toolbar.is-visible .icon-button {
+  animation: toolbar-item-in 220ms ease-out both;
+}
+.daily-toolbar.is-visible .icon-button:nth-child(2) {
+  animation-delay: 25ms;
+}
+.daily-toolbar.is-visible .icon-button:nth-child(3) {
+  animation-delay: 50ms;
+}
+.daily-toolbar.is-visible .icon-button:nth-child(4) {
+  animation-delay: 75ms;
+}
+.daily-toolbar.is-visible .icon-button:nth-child(6) {
+  animation-delay: 100ms;
+}
+.daily-toolbar.is-visible .icon-button:nth-child(7) {
+  animation-delay: 125ms;
+}
+.daily-toolbar.is-visible .icon-button:nth-child(8) {
+  animation-delay: 150ms;
+}
+.daily-toolbar.is-visible .icon-button:nth-child(9) {
+  animation-delay: 175ms;
 }
 .toolbar-divider {
   width: 1px;
@@ -204,11 +345,16 @@ select,
   cursor: pointer;
   transition:
     background var(--duration-fast),
-    color var(--duration-fast);
+    color var(--duration-fast),
+    transform var(--duration-fast);
 }
 .icon-button:hover {
   background: rgba(35, 38, 41, 0.07);
   color: var(--color-text);
+  transform: translateY(-1px);
+}
+.icon-button:active {
+  transform: translateY(0) scale(0.94);
 }
 .icon-button.active {
   background: var(--color-brand-soft);
@@ -241,6 +387,29 @@ select:focus-visible {
   background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(20px);
   box-shadow: var(--shadow-float);
+}
+.popover-enter-active,
+.popover-leave-active {
+  transform-origin: right bottom;
+  transition:
+    opacity 150ms ease,
+    transform 180ms cubic-bezier(0.22, 0.8, 0.25, 1);
+}
+.popover-enter-from,
+.popover-leave-to {
+  opacity: 0;
+  transform: translateY(8px) scale(0.98);
+}
+.composer-reveal-enter-active,
+.composer-reveal-leave-active {
+  transition:
+    opacity 150ms ease,
+    transform 170ms ease;
+}
+.composer-reveal-enter-from,
+.composer-reveal-leave-to {
+  opacity: 0;
+  transform: translateY(8px);
 }
 .recent-popover header {
   display: flex;
@@ -327,6 +496,10 @@ select:focus-visible {
 }
 .send-button:hover {
   background: var(--color-brand-hover);
+  transform: translateY(-1px);
+}
+.send-button:active {
+  transform: translateY(0) scale(0.94);
 }
 .send-button:disabled,
 .composer-tool:disabled {
@@ -356,6 +529,7 @@ select:focus-visible {
   align-items: center;
   border-bottom: 1px solid var(--color-border);
   background: var(--color-surface);
+  animation: workbench-bar-in 260ms ease-out both;
 }
 .workbench-brand {
   height: 100%;
@@ -413,6 +587,7 @@ select:focus-visible {
   padding: 12px 9px;
   border-right: 1px solid var(--color-border);
   background: #f0f2f3;
+  animation: workbench-sidebar-in 300ms 40ms ease-out both;
 }
 .workbench-sidebar nav,
 .sidebar-footer {
@@ -432,15 +607,21 @@ select:focus-visible {
   color: var(--color-text-muted);
   cursor: pointer;
   text-align: left;
+  transition:
+    background var(--duration-fast),
+    color var(--duration-fast),
+    transform var(--duration-fast);
 }
 .workbench-sidebar button:hover {
   background: rgba(32, 35, 38, 0.06);
   color: var(--color-text);
+  transform: translateX(2px);
 }
 .workbench-sidebar button.active {
   background: var(--color-surface);
   color: var(--color-text);
   box-shadow: 0 1px 3px rgba(25, 30, 34, 0.08);
+  transform: translateX(0);
 }
 .workbench-sidebar button b {
   min-width: 20px;
@@ -458,6 +639,7 @@ select:focus-visible {
   display: grid;
   grid-template-rows: 48px minmax(0, 1fr) auto;
   background: var(--color-surface);
+  animation: workbench-content-in 300ms 70ms ease-out both;
 }
 .workbench-main > .trace-view {
   grid-row: 1 / -1;
@@ -534,6 +716,16 @@ select:focus-visible {
   grid-template-columns: 30px minmax(0, 1fr);
   gap: 11px;
   padding: 14px 0;
+  animation: message-in 220ms ease-out both;
+}
+.message-row:nth-child(2) {
+  animation-delay: 25ms;
+}
+.message-row:nth-child(3) {
+  animation-delay: 50ms;
+}
+.message-row:nth-child(4) {
+  animation-delay: 75ms;
 }
 .message-avatar {
   display: grid;
@@ -604,6 +796,15 @@ select:focus-visible {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background: var(--color-surface);
+  animation: message-in 220ms ease-out both;
+  transition:
+    border-color var(--duration-fast),
+    transform var(--duration-fast),
+    box-shadow var(--duration-fast);
+}
+.tool-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 5px 14px rgba(25, 30, 34, 0.07);
 }
 .tool-card.complete {
   border-left: 3px solid var(--color-success);
@@ -753,6 +954,28 @@ select:focus-visible {
   padding: 22px;
   background: rgba(26, 29, 31, 0.38);
   backdrop-filter: blur(5px);
+}
+.dialog-enter-active,
+.dialog-leave-active {
+  transition:
+    opacity 160ms ease,
+    backdrop-filter 180ms ease;
+}
+.dialog-enter-active .settings-dialog,
+.dialog-leave-active .settings-dialog {
+  transition:
+    opacity 170ms ease,
+    transform 190ms cubic-bezier(0.22, 0.8, 0.25, 1);
+}
+.dialog-enter-from,
+.dialog-leave-to,
+.dialog-enter-from .settings-dialog,
+.dialog-leave-to .settings-dialog {
+  opacity: 0;
+}
+.dialog-enter-from .settings-dialog,
+.dialog-leave-to .settings-dialog {
+  transform: translateY(10px) scale(0.98);
 }
 .settings-dialog {
   width: min(560px, 100%);
@@ -920,6 +1143,76 @@ select:focus-visible {
 @keyframes pulse {
   50% {
     opacity: 0.45;
+  }
+}
+@keyframes daily-header-in {
+  from {
+    opacity: 0;
+    transform: translateY(-7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes live2d-stage-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes toolbar-item-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes workbench-bar-in {
+  from {
+    opacity: 0;
+    transform: translateY(-5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes workbench-sidebar-in {
+  from {
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+@keyframes workbench-content-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes message-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 @keyframes blink {

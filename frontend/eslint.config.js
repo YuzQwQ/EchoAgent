@@ -17,7 +17,7 @@ module.exports = [
   },
   {
     files: ['src/**/*.{ts,vue}'],
-    languageOptions: { globals: { window: 'readonly', document: 'readonly', navigator: 'readonly', performance: 'readonly', CustomEvent: 'readonly', Event: 'readonly', FileReader: 'readonly', Audio: 'readonly', WebSocket: 'readonly', URL: 'readonly', HeadersInit: 'readonly', MediaStream: 'readonly', HTMLAudioElement: 'readonly', HTMLCanvasElement: 'readonly', HTMLDivElement: 'readonly', HTMLTextAreaElement: 'readonly', HTMLInputElement: 'readonly', MouseEvent: 'readonly', PointerEvent: 'readonly', KeyboardEvent: 'readonly' } },
+    languageOptions: { globals: { window: 'readonly', document: 'readonly', navigator: 'readonly', performance: 'readonly', CustomEvent: 'readonly', Event: 'readonly', FileReader: 'readonly', Audio: 'readonly', WebSocket: 'readonly', URL: 'readonly', HeadersInit: 'readonly', MediaStream: 'readonly', HTMLElement: 'readonly', HTMLAudioElement: 'readonly', HTMLCanvasElement: 'readonly', HTMLDivElement: 'readonly', HTMLTextAreaElement: 'readonly', HTMLInputElement: 'readonly', MouseEvent: 'readonly', PointerEvent: 'readonly', KeyboardEvent: 'readonly' } },
     rules: {
       '@typescript-eslint/no-explicit-any': 'off',
       'vue/multi-word-component-names': 'off',
