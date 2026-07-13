@@ -133,6 +133,13 @@ class Config:
 
     LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", 30))
 
+    # Firecrawl public-web access
+    FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY", "").strip()
+    FIRECRAWL_API_URL = os.getenv("FIRECRAWL_API_URL", "https://api.firecrawl.dev").strip()
+    FIRECRAWL_TIMEOUT_SECONDS = float(os.getenv("FIRECRAWL_TIMEOUT_SECONDS", 30))
+    FIRECRAWL_MAX_SEARCH_RESULTS = int(os.getenv("FIRECRAWL_MAX_SEARCH_RESULTS", 8))
+    FIRECRAWL_MAX_PAGE_CHARS = int(os.getenv("FIRECRAWL_MAX_PAGE_CHARS", 30000))
+
     STT_PROVIDER = os.getenv("STT_PROVIDER", "google")
     STT_LANGUAGE = os.getenv("STT_LANGUAGE", "zh-CN")
     STT_API_KEY = os.getenv("STT_API_KEY", PRIMARY_API_KEY)
