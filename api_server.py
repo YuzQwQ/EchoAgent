@@ -3,12 +3,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from typing import Literal
 from core.agent import EchoAgent
 from core.tts_service import TTSService
 from core.vision_service import VisionService
 from core.llm_service import LLMService
 from core import observer as observer_core
 from core.observer import ObservationRequest, ObserverPipeline
+from core.learning import LearningError, LearningStore
+from core.tasks import TaskError, TaskManager
+from core.tools.confirmation import ConfirmationLookupError
 from config import config, refresh_workspace_paths, save_runtime_config_values
 from openai import OpenAI
 import uvicorn
@@ -191,6 +195,7 @@ async def security_middleware(request: Request, call_next):
 # 初始化 Agent 和 TTS
 agent = EchoAgent()
 tts_service = TTSService()
+task_manager = TaskManager()
 
 def _trace_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -268,6 +273,50 @@ class RuntimeConfigUpdate(BaseModel):
     vision_base_url: str | None = None
     vision_model_name: str | None = None
     workspace_root: str | None = None
+
+
+class LearningReviewRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    note: str | None = None
+
+
+class TaskCreateRequest(BaseModel):
+    prompt: str
+    title: str | None = None
+
+
+class TaskConfirmationRequest(BaseModel):
+    confirmation_id: str
+    approved: bool
+
+
+def _get_learning_store() -> LearningStore:
+    store = getattr(agent, "learning", None)
+    if store is None:
+        store = LearningStore()
+        agent.learning = store
+    return store
+
+
+def _learning_http_error(error: LearningError):
+    status_code = {
+        "not_found": 404,
+        "review_conflict": 409,
+        "store_unreadable": 503,
+        "store_invalid": 503,
+        "store_write_failed": 503,
+    }.get(error.error_type, 400)
+    raise HTTPException(
+        status_code=status_code,
+        detail={"error_type": error.error_type, "message": str(error)},
+    ) from error
+
+
+def _task_http_error(error: TaskError):
+    raise HTTPException(
+        status_code=error.status_code,
+        detail={"error_type": error.error_type, "message": str(error)},
+    ) from error
 
 
 def _normalize_workspace_root(workspace_root: str) -> str:
@@ -449,6 +498,7 @@ async def websocket_endpoint(websocket: WebSocket):
         return
     await websocket.accept()
     print("WebSocket connected")
+    connection_id = secrets.token_urlsafe(18)
     change_detector = observer_core.ObserverChangeDetector()
     
     try:
@@ -471,6 +521,63 @@ async def websocket_endpoint(websocket: WebSocket):
                 while pending_trace_events:
                     await websocket.send_json(pending_trace_events.pop(0))
 
+            if msg_type == "tool_confirmation":
+                confirmation_id = message_data.get("confirmation_id")
+                approved = message_data.get("approved")
+                if (
+                    not isinstance(confirmation_id, str)
+                    or not confirmation_id.strip()
+                    or len(confirmation_id) > 256
+                    or not isinstance(approved, bool)
+                ):
+                    await websocket.send_json({
+                        "type": "tool_confirmation_error",
+                        "error_type": "invalid_confirmation_message",
+                        "message": "确认消息必须包含有效 confirmation_id 和布尔 approved",
+                    })
+                    continue
+                try:
+                    for chunk in agent.resolve_tool_confirmation(
+                        confirmation_id.strip(),
+                        approved,
+                        connection_id,
+                        event_sink=queue_trace_event,
+                    ):
+                        await flush_trace_events()
+                        await websocket.send_json({
+                            "type": "chunk",
+                            "content": chunk,
+                            "is_final": False,
+                        })
+                        await asyncio.sleep(0.01)
+                    await flush_trace_events()
+                    await websocket.send_json({
+                        "type": "done",
+                        "content": "",
+                        "is_final": True,
+                    })
+                except ConfirmationLookupError as e:
+                    await websocket.send_json({
+                        "type": "tool_confirmation_error",
+                        "error_type": e.error_type,
+                        "message": str(e),
+                    })
+                except Exception as e:
+                    await websocket.send_json({
+                        "type": "tool_confirmation_error",
+                        "error_type": "confirmation_resume_error",
+                        "message": f"恢复工具调用失败：{str(e)}",
+                    })
+                continue
+
+            if agent.has_pending_confirmation(connection_id):
+                await websocket.send_json({
+                    "type": "tool_confirmation_error",
+                    "error_type": "tool_confirmation_pending",
+                    "message": "请先处理当前工具确认，再发送新的请求",
+                })
+                continue
+
             # 用户主动交互，重置冷却时间
             is_observer_image = msg_type == "image" and message_data.get("mode") == "observer"
             if msg_type in ["text", "audio"] or (msg_type == "image" and not is_observer_image):
@@ -488,7 +595,13 @@ async def websocket_endpoint(websocket: WebSocket):
                         change_detector,
                     )
                     if observe_input:
-                        for chunk in agent.chat(observe_input, allow_behavior_memory=True, allow_l0=True, event_sink=queue_trace_event):
+                        for chunk in agent.chat(
+                            observe_input,
+                            allow_behavior_memory=True,
+                            allow_l0=True,
+                            event_sink=queue_trace_event,
+                            confirmation_owner=connection_id,
+                        ):
                             await flush_trace_events()
                             await websocket.send_json({
                                 "type": "chunk",
@@ -616,7 +729,13 @@ async def websocket_endpoint(websocket: WebSocket):
                             change_detector,
                         )
                         if observe_input:
-                            for chunk in agent.chat(observe_input, allow_behavior_memory=True, allow_l0=True, event_sink=queue_trace_event):
+                            for chunk in agent.chat(
+                                observe_input,
+                                allow_behavior_memory=True,
+                                allow_l0=True,
+                                event_sink=queue_trace_event,
+                                confirmation_owner=connection_id,
+                            ):
                                 await flush_trace_events()
                                 await websocket.send_json({
                                     "type": "chunk",
@@ -677,7 +796,13 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 try:
                     chunk_id = 0
-                    for chunk in agent.chat(user_input, allow_behavior_memory=allow_behavior_memory, allow_l0=allow_l0, event_sink=queue_trace_event):
+                    for chunk in agent.chat(
+                        user_input,
+                        allow_behavior_memory=allow_behavior_memory,
+                        allow_l0=allow_l0,
+                        event_sink=queue_trace_event,
+                        confirmation_owner=connection_id,
+                    ):
                         full_response += chunk
                         tts_buffer += chunk
                         await flush_trace_events()
@@ -758,6 +883,10 @@ async def websocket_endpoint(websocket: WebSocket):
         print("WebSocket disconnected")
     except Exception as e:
         print(f"WebSocket error: {e}")
+    finally:
+        cancelled = agent.cancel_pending_confirmations(connection_id)
+        if cancelled:
+            print(f"WebSocket disconnected; cancelled {cancelled} pending confirmations")
 
 # TTS 消费者 Worker
 async def tts_worker(websocket: WebSocket, queue: asyncio.Queue, service: TTSService):
@@ -870,6 +999,139 @@ def update_runtime_config(update: RuntimeConfigUpdate, request: Request, x_admin
             "workspace_root": config.WORKSPACE_ROOT
         }
     }
+
+
+@app.get("/learning-candidates")
+def list_learning_candidates(
+    request: Request,
+    status: str = "pending",
+    x_access_token: str | None = Header(default=None, alias="X-Access-Token"),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    _require_read_access(request, x_access_token, x_admin_token)
+    try:
+        candidates = _get_learning_store().list_candidates(status)
+    except LearningError as error:
+        _learning_http_error(error)
+    return {
+        "ok": True,
+        "enabled": bool(config.GOVERNED_LEARNING_ENABLED),
+        "workspace_root": config.WORKSPACE_ROOT,
+        "status": status,
+        "candidates": [candidate.to_dict() for candidate in candidates],
+    }
+
+
+@app.post("/learning-candidates/{candidate_id}/review")
+def review_learning_candidate(
+    candidate_id: str,
+    review: LearningReviewRequest,
+    request: Request,
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    _require_write_access(request, x_admin_token)
+    try:
+        candidate, changed = _get_learning_store().review_candidate(
+            candidate_id,
+            review.decision,
+            review.note or "",
+        )
+    except LearningError as error:
+        _learning_http_error(error)
+    trace_event = _runtime_trace_event(
+        "learning_candidate_reviewed",
+        message=f"Learning candidate review status: {candidate.status}",
+        candidate_id=candidate.id,
+        kind=candidate.kind,
+        status=candidate.status,
+        changed=changed,
+    )
+    return {
+        "ok": True,
+        "changed": changed,
+        "candidate": candidate.to_dict(),
+        "trace_event": trace_event,
+    }
+
+
+@app.get("/tasks")
+def list_tasks(
+    request: Request,
+    x_access_token: str | None = Header(default=None, alias="X-Access-Token"),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    _require_read_access(request, x_access_token, x_admin_token)
+    try:
+        tasks = task_manager.list_tasks()
+    except TaskError as error:
+        _task_http_error(error)
+    return {
+        "ok": True,
+        "enabled": task_manager.enabled,
+        "tasks": tasks,
+    }
+
+
+@app.get("/tasks/{task_id}")
+def get_task(
+    task_id: str,
+    request: Request,
+    x_access_token: str | None = Header(default=None, alias="X-Access-Token"),
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    _require_read_access(request, x_access_token, x_admin_token)
+    try:
+        task = task_manager.get_task(task_id)
+    except TaskError as error:
+        _task_http_error(error)
+    return {"ok": True, "task": task}
+
+
+@app.post("/tasks", status_code=201)
+def create_task(
+    task: TaskCreateRequest,
+    request: Request,
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    _require_write_access(request, x_admin_token)
+    try:
+        created = task_manager.create_task(task.prompt, task.title)
+    except TaskError as error:
+        _task_http_error(error)
+    return {"ok": True, "task": created}
+
+
+@app.post("/tasks/{task_id}/cancel")
+def cancel_task(
+    task_id: str,
+    request: Request,
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    _require_write_access(request, x_admin_token)
+    try:
+        task = task_manager.cancel_task(task_id)
+    except TaskError as error:
+        _task_http_error(error)
+    return {"ok": True, "task": task}
+
+
+@app.post("/tasks/{task_id}/confirmation")
+def resolve_task_confirmation(
+    task_id: str,
+    confirmation: TaskConfirmationRequest,
+    request: Request,
+    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+):
+    _require_write_access(request, x_admin_token)
+    try:
+        task = task_manager.resolve_confirmation(
+            task_id,
+            confirmation.confirmation_id,
+            confirmation.approved,
+        )
+    except TaskError as error:
+        _task_http_error(error)
+    return {"ok": True, "task": task}
 
 try:
     app.mount("/ui", StaticFiles(directory="frontend", html=True), name="static")

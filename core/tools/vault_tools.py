@@ -3,7 +3,15 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
-from core.tools.base import BaseTool
+from core.tools.base import (
+    AccessCategory,
+    BaseTool,
+    RiskLevel,
+    RuntimeMode,
+    ToolMetadata,
+    Toolset,
+    build_tool_metadata,
+)
 from core.vault import VaultAdapter, VaultError
 
 
@@ -17,8 +25,9 @@ class VaultToolBase(BaseTool):
         name: str,
         description: str,
         adapter_factory: Callable[[], VaultAdapter] | None = None,
+        metadata: ToolMetadata | None = None,
     ):
-        super().__init__(name, description)
+        super().__init__(name, description, metadata)
         self._adapter_factory = adapter_factory or VaultAdapter
 
     def _adapter(self) -> VaultAdapter:
@@ -44,7 +53,18 @@ class SearchVaultTool(VaultToolBase):
             "For a concrete answer, call read_vault_page with the candidate path, heading, and line_start "
             "before using the note's contents. Do not treat a search snippet as the complete source."
         )
-        super().__init__("search_vault", description, adapter_factory)
+        super().__init__(
+            "search_vault",
+            description,
+            adapter_factory,
+            build_tool_metadata(
+                Toolset.VAULT,
+                RiskLevel.LOW,
+                AccessCategory.READ,
+                allowed_modes=(RuntimeMode.CHAT, RuntimeMode.BACKGROUND),
+                discovery_terms=("本地知识库", "Obsidian", "学习笔记", "项目资料"),
+            ),
+        )
 
     def to_dict(self):
         return {
@@ -112,7 +132,18 @@ class ReadVaultPageTool(VaultToolBase):
             "and line_start from that result to read only the matched section. Use the returned relative path "
             "and heading as the source citation, and respect truncation metadata."
         )
-        super().__init__("read_vault_page", description, adapter_factory)
+        super().__init__(
+            "read_vault_page",
+            description,
+            adapter_factory,
+            build_tool_metadata(
+                Toolset.VAULT,
+                RiskLevel.LOW,
+                AccessCategory.READ,
+                allowed_modes=(RuntimeMode.CHAT, RuntimeMode.BACKGROUND),
+                discovery_terms=("读取知识库", "Markdown 原文", "笔记章节"),
+            ),
+        )
 
     def to_dict(self):
         return {

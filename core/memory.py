@@ -4,8 +4,10 @@ import time
 import threading
 import atexit
 import copy
+import uuid
 from typing import List, Dict, Any
 from config import config, load_system_prompt
+from core.retrieval import bounded_snippet, clamp_limit, lexical_score, normalize_query
 
 class MemoryManager:
     def __init__(self, file_path: str | None = None):
@@ -29,6 +31,7 @@ class MemoryManager:
         return {
             "summary": "",
             "messages": [],
+            "archived_messages": [],
             "behavior_fragments": [],
             "memory_layers": {
                 "L0_observe": [],
@@ -59,6 +62,8 @@ class MemoryManager:
         if data.get("summary"):
             return False
         if data.get("messages"):
+            return False
+        if data.get("archived_messages"):
             return False
         memory_layers = data.get("memory_layers") or {}
         return not any(memory_layers.get(layer_name) for layer_name in memory_layers)
@@ -97,6 +102,8 @@ class MemoryManager:
             data["summary"] = ""
         if "messages" not in data:
             data["messages"] = []
+        if "archived_messages" not in data or not isinstance(data["archived_messages"], list):
+            data["archived_messages"] = []
         if "behavior_fragments" not in data:
             data["behavior_fragments"] = []
         if "memory_layers" not in data:
@@ -331,7 +338,7 @@ class MemoryManager:
         return data["memory_meta"].get("cooldown", {"last_ref_id": "", "last_ref_turn": 0})
 
     def pop_oldest_messages(self, count: int = 1) -> List[Dict[str, str]]:
-        """移除并返回最早的几条消息（用于摘要）"""
+        """Archive and remove the oldest active messages for rolling summary."""
         removed = []
         def mutate(data):
             nonlocal removed
@@ -340,8 +347,106 @@ class MemoryManager:
                 return
             removed = data["messages"][:count]
             data["messages"] = data["messages"][count:]
-        self._mutate_data(mutate)
+            maximum = config.HISTORY_ARCHIVE_MAX_MESSAGES
+            if maximum <= 0:
+                return
+            archived_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            archive = data["archived_messages"]
+            for message in removed:
+                archive.append(
+                    {
+                        "id": f"hm_{uuid.uuid4().hex[:16]}",
+                        "role": str(message.get("role", "")),
+                        "content": str(message.get("content", "")),
+                        "archived_at": archived_at,
+                    }
+                )
+            if len(archive) > maximum:
+                archive[:] = archive[-maximum:]
+        self._mutate_data(mutate, force=True)
         return removed
+
+    def get_archived_messages(self) -> List[Dict[str, Any]]:
+        return self.load_data().get("archived_messages", [])
+
+    def search_conversation(self, query: str, limit: int = 5) -> List[Dict[str, Any]]:
+        normalized_query = normalize_query(query, config.HISTORY_SEARCH_MAX_QUERY_CHARS)
+        result_limit = clamp_limit(limit, 5, config.HISTORY_SEARCH_MAX_RESULTS)
+        data = self.load_data()
+        matches = []
+
+        active = list(data.get("messages", []))
+        if active and active[-1].get("role") == "user":
+            active = active[:-1]
+        for index, message in enumerate(active):
+            content = str(message.get("content", ""))
+            score = lexical_score(normalized_query, ((content, 5),))
+            if score <= 0:
+                continue
+            snippet, truncated = bounded_snippet(
+                content,
+                config.HISTORY_SEARCH_MAX_SNIPPET_CHARS,
+            )
+            matches.append(
+                {
+                    "source": "active",
+                    "source_ref": f"active:{index}",
+                    "role": str(message.get("role", "")),
+                    "snippet": snippet,
+                    "truncated": truncated,
+                    "score": score,
+                }
+            )
+
+        for index, message in enumerate(data.get("archived_messages", [])):
+            content = str(message.get("content", ""))
+            score = lexical_score(normalized_query, ((content, 5),))
+            if score <= 0:
+                continue
+            snippet, truncated = bounded_snippet(
+                content,
+                config.HISTORY_SEARCH_MAX_SNIPPET_CHARS,
+            )
+            source_id = str(message.get("id") or f"index-{index}")
+            matches.append(
+                {
+                    "source": "archive",
+                    "source_ref": f"archive:{source_id}",
+                    "role": str(message.get("role", "")),
+                    "snippet": snippet,
+                    "truncated": truncated,
+                    "score": score,
+                    "archived_at": str(message.get("archived_at", "")),
+                }
+            )
+
+        summary = str(data.get("summary", ""))
+        summary_score = lexical_score(normalized_query, ((summary, 3),))
+        if summary_score > 0:
+            snippet, truncated = bounded_snippet(
+                summary,
+                config.HISTORY_SEARCH_MAX_SNIPPET_CHARS,
+            )
+            matches.append(
+                {
+                    "source": "summary",
+                    "source_ref": "summary:current",
+                    "role": "system",
+                    "snippet": snippet,
+                    "truncated": truncated,
+                    "score": summary_score,
+                }
+            )
+
+        source_rank = {"active": 0, "archive": 1, "summary": 2}
+        matches.sort(
+            key=lambda item: (
+                -item["score"],
+                source_rank.get(item["source"], 9),
+                item["source_ref"],
+            )
+        )
+        return matches[:result_limit]
 
     def get_context(self) -> List[Dict[str, str]]:
         """获取用于传给 LLM 的上下文"""
@@ -370,3 +475,33 @@ class MemoryManager:
     def clear_history(self):
         """清空所有历史和摘要"""
         self.save_data(self._default_data(), force=True)
+
+
+class InMemoryMemoryManager(MemoryManager):
+    """MemoryManager-compatible session storage with no filesystem persistence."""
+
+    def __init__(self):
+        self.file_path = ":memory:"
+        self._legacy_file_path = ""
+        self._history_dir = ""
+        self._max_files = 0
+        self._max_bytes = 0
+        self._cache_data = self._default_data()
+        self._dirty = False
+        self._write_counter = 0
+        self._last_flush = time.time()
+        self._flush_every = 5
+        self._flush_interval = 2.0
+        self._lock = threading.Lock()
+
+    def _load_from_disk(self) -> Dict[str, Any]:
+        return self._default_data()
+
+    def _write_to_disk(self, data: Dict[str, Any], allow_rotate: bool = True):
+        return None
+
+    def flush(self):
+        with self._lock:
+            self._dirty = False
+            self._write_counter = 0
+            self._last_flush = time.time()

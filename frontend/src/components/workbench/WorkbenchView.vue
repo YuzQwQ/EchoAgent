@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import {
+  BrainCircuit,
   Clipboard,
+  ListChecks,
   MessageSquareText,
   PanelRightOpen,
   Settings,
@@ -12,22 +14,36 @@ import {
 import ComposerBox from "../shared/ComposerBox.vue";
 import ConnectionBadge from "../shared/ConnectionBadge.vue";
 import ConversationView from "./ConversationView.vue";
+import LearningReview from "./LearningReview.vue";
+import TaskPanel from "./TaskPanel.vue";
 import ToolActivity from "./ToolActivity.vue";
 import TracePanel from "./TracePanel.vue";
 import { useRuntimeStore } from "../../stores/runtime";
 import { useSessionStore } from "../../stores/session";
+import { useTaskStore } from "../../stores/tasks";
 import { useTraceStore } from "../../stores/trace";
 
-type View = "conversation" | "tools" | "trace";
+type View = "conversation" | "tools" | "learning" | "tasks" | "trace";
 const runtime = useRuntimeStore();
 const session = useSessionStore();
+const tasks = useTaskStore();
 const trace = useTraceStore();
 const view = ref<View>("conversation");
+const activeTaskCount = computed(
+  () =>
+    tasks.items.filter((task) =>
+      ["queued", "running", "waiting_confirmation"].includes(task.status),
+    ).length,
+);
 const title = computed(
   () =>
-    ({ conversation: "当前会话", tools: "工具活动", trace: "运行日志" })[
-      view.value
-    ],
+    ({
+      conversation: "当前会话",
+      tools: "工具活动",
+      learning: "学习审核",
+      tasks: "后台任务",
+      trace: "运行日志",
+    })[view.value],
 );
 async function copyTurn(): Promise<void> {
   const text = session.currentTurnText();
@@ -70,6 +86,16 @@ function openSettings(): void {
           <button :class="{ active: view === 'tools' }" @click="view = 'tools'">
             <Wrench :size="18" /><span>工具活动</span>
           </button>
+          <button
+            :class="{ active: view === 'learning' }"
+            @click="view = 'learning'"
+          >
+            <BrainCircuit :size="18" /><span>学习审核</span>
+          </button>
+          <button :class="{ active: view === 'tasks' }" @click="view = 'tasks'">
+            <ListChecks :size="18" /><span>任务</span>
+            <b v-if="activeTaskCount">{{ Math.min(activeTaskCount, 99) }}</b>
+          </button>
           <button :class="{ active: view === 'trace' }" @click="view = 'trace'">
             <Terminal :size="18" /><span>运行日志</span
             ><b v-if="trace.events.length">{{
@@ -91,6 +117,9 @@ function openSettings(): void {
             ><span v-if="view === 'conversation'"
               >{{ session.messages.length }} 条消息</span
             >
+            <span v-else-if="view === 'tasks'">
+              {{ tasks.items.length }} 项，{{ activeTaskCount }} 项进行中
+            </span>
           </div>
           <div v-if="view === 'conversation'" class="toolbar-actions">
             <button title="复制本轮" @click="copyTurn">
@@ -103,8 +132,10 @@ function openSettings(): void {
         </header>
         <ConversationView v-if="view === 'conversation'" />
         <ToolActivity v-else-if="view === 'tools'" />
+        <LearningReview v-else-if="view === 'learning'" />
+        <TaskPanel v-else-if="view === 'tasks'" />
         <TracePanel v-else />
-        <footer v-if="view !== 'trace'" class="workbench-composer">
+        <footer v-if="view === 'conversation'" class="workbench-composer">
           <ComposerBox placeholder="输入消息，Enter 发送，Shift+Enter 换行" />
         </footer>
       </main>

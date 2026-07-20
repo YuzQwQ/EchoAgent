@@ -61,7 +61,24 @@ def refresh_workspace_paths(workspace_root: str):
         if config.HISTORY_SESSION_ID
         else os.path.join(root, "conversation.json")
     )
+    config.LEARNING_DIR = os.path.abspath(os.path.join(root, ".echo", "learning"))
+    config.LEARNING_STORE_FILE = os.path.join(config.LEARNING_DIR, "candidates.json")
     return root
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return min(maximum, max(minimum, value))
 
 def load_system_prompt():
     """从文件加载 System Prompt"""
@@ -129,9 +146,91 @@ class Config:
         else os.path.join(WORKSPACE_ROOT, "conversation.json")
     )
     LEGACY_HISTORY_FILE = os.path.join(PROJECT_ROOT, "conversation.json")
-    MAX_HISTORY_ROUNDS = int(os.getenv("MAX_HISTORY_ROUNDS", 10))
+    MAX_HISTORY_ROUNDS = _env_int("MAX_HISTORY_ROUNDS", 10, 1, 100)
+    HISTORY_ARCHIVE_MAX_MESSAGES = _env_int(
+        "ECHO_HISTORY_ARCHIVE_MAX_MESSAGES", 500, 0, 5000
+    )
+    HISTORY_SEARCH_MAX_RESULTS = _env_int(
+        "ECHO_HISTORY_SEARCH_MAX_RESULTS", 8, 1, 20
+    )
+    HISTORY_SEARCH_MAX_QUERY_CHARS = _env_int(
+        "ECHO_HISTORY_SEARCH_MAX_QUERY_CHARS", 240, 1, 1000
+    )
+    HISTORY_SEARCH_MAX_SNIPPET_CHARS = _env_int(
+        "ECHO_HISTORY_SEARCH_MAX_SNIPPET_CHARS", 500, 80, 2000
+    )
+
+    # Governed learning candidates and approved context.
+    GOVERNED_LEARNING_ENABLED = _env_flag("ECHO_GOVERNED_LEARNING_ENABLED", True)
+    LEARNING_DIR = os.path.abspath(os.path.join(WORKSPACE_ROOT, ".echo", "learning"))
+    LEARNING_STORE_FILE = os.path.join(LEARNING_DIR, "candidates.json")
+    LEARNING_MAX_CANDIDATES = int(os.getenv("ECHO_LEARNING_MAX_CANDIDATES", 500))
+    LEARNING_MAX_TITLE_CHARS = int(os.getenv("ECHO_LEARNING_MAX_TITLE_CHARS", 120))
+    LEARNING_MAX_CONTENT_CHARS = int(os.getenv("ECHO_LEARNING_MAX_CONTENT_CHARS", 4000))
+    LEARNING_MAX_REASON_CHARS = int(os.getenv("ECHO_LEARNING_MAX_REASON_CHARS", 600))
+    LEARNING_MAX_REVIEW_NOTE_CHARS = int(os.getenv("ECHO_LEARNING_MAX_REVIEW_NOTE_CHARS", 600))
+    LEARNING_MAX_MEMORY_CONTEXT_ITEMS = int(
+        os.getenv("ECHO_LEARNING_MAX_MEMORY_CONTEXT_ITEMS", 20)
+    )
+    LEARNING_MAX_SKILL_CONTEXT_ITEMS = int(
+        os.getenv("ECHO_LEARNING_MAX_SKILL_CONTEXT_ITEMS", 5)
+    )
+    LEARNING_MAX_CONTEXT_CHARS = int(os.getenv("ECHO_LEARNING_MAX_CONTEXT_CHARS", 12000))
+    LEARNING_SEARCH_MAX_RESULTS = _env_int(
+        "ECHO_LEARNING_SEARCH_MAX_RESULTS", 5, 1, 20
+    )
+    LEARNING_SEARCH_MAX_QUERY_CHARS = _env_int(
+        "ECHO_LEARNING_SEARCH_MAX_QUERY_CHARS", 240, 1, 1000
+    )
+    LEARNING_SEARCH_MAX_SNIPPET_CHARS = _env_int(
+        "ECHO_LEARNING_SEARCH_MAX_SNIPPET_CHARS", 800, 80, 2000
+    )
+    APPROVED_SKILL_MODE = os.getenv("ECHO_APPROVED_SKILL_MODE", "search").strip().lower()
+    if APPROVED_SKILL_MODE not in {"search", "eager"}:
+        APPROVED_SKILL_MODE = "search"
 
     LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", 30))
+
+    # Phase-one context assembly rollout. "legacy" remains the rollback path.
+    CONTEXT_ASSEMBLY_MODE = os.getenv("ECHO_CONTEXT_ASSEMBLY_MODE", "new").strip().lower()
+    if CONTEXT_ASSEMBLY_MODE not in {"legacy", "new"}:
+        CONTEXT_ASSEMBLY_MODE = "legacy"
+    CONTEXT_BUDGET_CHARS = int(os.getenv("ECHO_CONTEXT_BUDGET_CHARS", 120000))
+    CONTEXT_COMPRESSION_MODE = os.getenv(
+        "ECHO_CONTEXT_COMPRESSION_MODE", "trim"
+    ).strip().lower()
+    if CONTEXT_COMPRESSION_MODE not in {"trim", "diagnose"}:
+        CONTEXT_COMPRESSION_MODE = "trim"
+
+    TOOL_DISCOVERY_MODE = os.getenv("ECHO_TOOL_DISCOVERY_MODE", "search").strip().lower()
+    if TOOL_DISCOVERY_MODE not in {"search", "full"}:
+        TOOL_DISCOVERY_MODE = "search"
+    TOOL_DISCOVERY_MAX_RESULTS = _env_int(
+        "ECHO_TOOL_DISCOVERY_MAX_RESULTS", 8, 1, 20
+    )
+    TOOL_DISCOVERY_MAX_QUERY_CHARS = _env_int(
+        "ECHO_TOOL_DISCOVERY_MAX_QUERY_CHARS", 240, 1, 1000
+    )
+
+    # Phase-four tool execution safety. Compatibility remains an explicit rollback.
+    TOOL_POLICY_MODE = os.getenv("ECHO_TOOL_POLICY_MODE", "enforce").strip().lower()
+    if TOOL_POLICY_MODE not in {"enforce", "compatibility"}:
+        TOOL_POLICY_MODE = "enforce"
+    TOOL_CONFIRMATION_TIMEOUT_SECONDS = _env_int(
+        "ECHO_TOOL_CONFIRMATION_TIMEOUT_SECONDS", 300, 15, 3600
+    )
+
+    # Phase-5A in-process one-shot task runtime.
+    TASKS_ENABLED = _env_flag("ECHO_TASKS_ENABLED", True)
+    TASK_MAX_WORKERS = _env_int("ECHO_TASK_MAX_WORKERS", 1, 1, 4)
+    TASK_MAX_RETAINED = _env_int("ECHO_TASK_MAX_RETAINED", 100, 10, 500)
+    TASK_MAX_TITLE_CHARS = _env_int("ECHO_TASK_MAX_TITLE_CHARS", 120, 20, 300)
+    TASK_MAX_PROMPT_CHARS = _env_int("ECHO_TASK_MAX_PROMPT_CHARS", 8000, 200, 30000)
+    TASK_MAX_RESULT_CHARS = _env_int("ECHO_TASK_MAX_RESULT_CHARS", 20000, 1000, 100000)
+    TASK_MAX_ACTIVITY_CHARS = _env_int("ECHO_TASK_MAX_ACTIVITY_CHARS", 300, 80, 1000)
+    TASK_CONTEXT_BUDGET_CHARS = _env_int(
+        "ECHO_TASK_CONTEXT_BUDGET_CHARS", 60000, 8000, 200000
+    )
 
     # Firecrawl public-web access
     FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY", "").strip()

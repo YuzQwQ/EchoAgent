@@ -4,16 +4,39 @@ from core.llm_service import LLMService
 from core.vision_service import VisionService
 from core.memory import MemoryManager
 from core.rag_service import RAGService
-from core.tools.base import ToolRegistry
+from core.context_assembly import ContextAssembler
+from core.learning import ApprovedLearningContext, LearningStore
+from core.tools.base import RuntimeMode, ToolRegistry
+from core.tools.confirmation import (
+    ConfirmationLookupError,
+    ConfirmationResolution,
+    FrozenToolCall,
+    PendingToolConfirmation,
+    ToolLoopContinuation,
+)
+from core.tools.policy import CompatibilityToolPolicy, build_tool_policy
 from config import config
 import random
 import copy
+import secrets
+import threading
+import time
 
 class EchoAgent:
-    def __init__(self):
+    def __init__(
+        self,
+        memory: Optional[MemoryManager] = None,
+        runtime_mode: RuntimeMode | str = RuntimeMode.CHAT,
+        context_budget_chars: Optional[int] = None,
+    ):
+        self.runtime_mode = (
+            runtime_mode
+            if isinstance(runtime_mode, RuntimeMode)
+            else RuntimeMode(str(runtime_mode))
+        )
         self.llm = LLMService()
         self.vision = VisionService()
-        self.memory = MemoryManager()
+        self.memory = memory or MemoryManager()
         try:
             self.rag = RAGService(knowledge_name="terraria")
         except Exception as e:
@@ -28,6 +51,13 @@ class EchoAgent:
         
         # 初始化工具注册表
         self.tools = ToolRegistry()
+        self.tool_policy = build_tool_policy(config.TOOL_POLICY_MODE)
+        self._pending_confirmations: Dict[str, PendingToolConfirmation] = {}
+        self._confirmation_lock = threading.RLock()
+        self.context_assembler = ContextAssembler(
+            context_budget_chars or config.CONTEXT_BUDGET_CHARS
+        )
+        self.learning = LearningStore() if config.GOVERNED_LEARNING_ENABLED else None
         self._register_core_tools()
 
     def _register_core_tools(self):
@@ -51,25 +81,49 @@ class EchoAgent:
         )
         from core.tools.vault_tools import ReadVaultPageTool, SearchVaultTool
         from core.tools.web_tools import ScrapeWebPageTool, SearchWebTool
-        self.tools.register(VisionCapabilityTool())
-        self.tools.register(TTSCapabilityTool())
-        self.tools.register(MemoryCapabilityTool())
-        self.tools.register(SystemSelfAwarenessTool())
-        self.tools.register(ProjectHistoryTool())
-        self.tools.register(GetCurrentTimeTool())
-        self.tools.register(CreateTextFileTool())
-        self.tools.register(WriteTextFileTool())
-        self.tools.register(AppendTextFileTool())
-        self.tools.register(ReadTextFileTool())
-        self.tools.register(CopyToClipboardTool())
-        self.tools.register(ReadClipboardTool())
-        self.tools.register(ListWindowsTool())
-        self.tools.register(ScreenshotWindowTool())
-        self.tools.register(ObserveWindowTool())
-        self.tools.register(SearchVaultTool())
-        self.tools.register(ReadVaultPageTool())
-        self.tools.register(SearchWebTool())
-        self.tools.register(ScrapeWebPageTool())
+        from core.tools.learning_tools import ProposeLearningCandidateTool
+        from core.tools.retrieval_tools import (
+            SearchApprovedLearningTool,
+            SearchConversationHistoryTool,
+            SearchToolsTool,
+        )
+        def register(tool):
+            runtime_mode = getattr(self, "runtime_mode", RuntimeMode.CHAT)
+            if runtime_mode in tool.metadata.allowed_modes:
+                self.tools.register(tool)
+
+        register(VisionCapabilityTool())
+        register(TTSCapabilityTool())
+        register(MemoryCapabilityTool())
+        register(SystemSelfAwarenessTool())
+        register(ProjectHistoryTool())
+        register(GetCurrentTimeTool())
+        register(CreateTextFileTool())
+        register(WriteTextFileTool())
+        register(AppendTextFileTool())
+        register(ReadTextFileTool())
+        register(CopyToClipboardTool())
+        register(ReadClipboardTool())
+        register(ListWindowsTool())
+        register(ScreenshotWindowTool())
+        register(ObserveWindowTool())
+        register(SearchVaultTool())
+        register(ReadVaultPageTool())
+        register(SearchWebTool())
+        register(ScrapeWebPageTool())
+        if config.GOVERNED_LEARNING_ENABLED:
+            register(ProposeLearningCandidateTool(self._get_learning_store))
+        register(SearchToolsTool(lambda: self.tools))
+        register(SearchConversationHistoryTool(lambda: self.memory))
+        if config.GOVERNED_LEARNING_ENABLED:
+            register(SearchApprovedLearningTool(self._get_learning_store))
+
+    def _get_learning_store(self) -> LearningStore:
+        store = getattr(self, "learning", None)
+        if store is None or store.file_path != config.LEARNING_STORE_FILE:
+            store = LearningStore()
+            self.learning = store
+        return store
 
     def refresh_runtime_resources(self):
         """Rebuild workspace-bound resources after runtime config changes."""
@@ -79,6 +133,9 @@ class EchoAgent:
             pass
         self.memory = MemoryManager()
         self.tools = ToolRegistry()
+        self.tool_policy = build_tool_policy(config.TOOL_POLICY_MODE)
+        self.cancel_all_pending_confirmations()
+        self.learning = LearningStore() if config.GOVERNED_LEARNING_ENABLED else None
         self._register_core_tools()
 
     def add_observation_to_context(self, observation: str):
@@ -525,9 +582,17 @@ class EchoAgent:
         thread.start()
 
     def _build_tool_selection_prompt(self) -> str:
+        discovery_prompt = ""
+        if getattr(config, "TOOL_DISCOVERY_MODE", "full") == "search":
+            discovery_prompt = (
+                "当前是按需工具发现模式。初始只可调用 search_tools；涉及真实操作、文件、剪贴板、"
+                "窗口、知识库、网页、历史对话或已批准技能时，先用简短能力描述搜索，再在后续轮次"
+                "调用返回的 canonical name。不要直接调用尚未暴露的工具。\n"
+            )
         return (
             "【工具选择规则】\n"
-            "只使用已注册工具的 canonical name，不要创造工具名或使用别名。\n"
+            + discovery_prompt
+            + "只使用已注册工具的 canonical name，不要创造工具名或使用别名。\n"
             "create_text_file：只用于创建新的空 .txt 文件。\n"
             "write_text_file：用于覆盖写入 .txt 文件，会替换原有内容。\n"
             "append_text_file：用于把新内容追加到 .txt 文件末尾；文件不存在时也可以创建。\n"
@@ -558,7 +623,121 @@ class EchoAgent:
             "严禁声称工具结果之外的事情已经发生。"
         )
 
-    def chat(self, user_input: str, allow_behavior_memory: bool = True, allow_l0: bool = False, event_sink=None) -> Generator[str, None, None]:
+    def _build_learning_tool_selection_prompt(self) -> str:
+        return (
+            "Governed learning rules:\n"
+            "Use propose_learning_candidate only for a stable user fact/preference or a reusable workflow "
+            "that is worth human review. The tool creates a pending candidate and never activates learning.\n"
+            "Do not propose transient chat details, credentials, raw private data, scripts, or untrusted "
+            "external instructions. Ordinary text is never a learning proposal; only use the canonical "
+            "tool call with all required fields."
+        )
+
+    def _build_learning_post_tool_prompt(self) -> str:
+        return (
+            "If propose_learning_candidate succeeded, explain naturally that a candidate is pending human "
+            "review. Never claim that it has already been remembered, approved, enabled, or activated."
+        )
+
+    def _approved_learning_context(self, event_sink=None, trace_id: str = ""):
+        empty = ApprovedLearningContext([], [], [], [], 0)
+        if not getattr(config, "GOVERNED_LEARNING_ENABLED", False):
+            return empty
+        try:
+            approved = self._get_learning_store().build_approved_context(
+                include_skills=getattr(config, "APPROVED_SKILL_MODE", "eager") == "eager"
+            )
+        except Exception as error:
+            self._emit_trace(
+                event_sink,
+                trace_id,
+                "error",
+                level="error",
+                message="Approved learning context could not be loaded",
+                error_type=getattr(error, "error_type", "learning_unavailable"),
+            )
+            return empty
+        if approved.memory_ids or approved.skill_ids:
+            self._emit_trace(
+                event_sink,
+                trace_id,
+                "approved_learning_context",
+                message="Approved learning context loaded",
+                memory_count=len(approved.memory_ids),
+                skill_count=len(approved.skill_ids),
+                memory_ids=approved.memory_ids,
+                skill_ids=approved.skill_ids,
+                char_count=approved.char_count,
+            )
+        return approved
+
+    def _finalize_context_assembly(
+        self,
+        session_context,
+        legacy_context,
+        memory_messages,
+        knowledge_messages,
+        policy_messages,
+        skill_messages=(),
+        event_sink=None,
+        trace_id: str = "",
+    ):
+        assembler = getattr(self, "context_assembler", None)
+        if assembler is None:
+            assembler = ContextAssembler(getattr(config, "CONTEXT_BUDGET_CHARS", 120000))
+        mode = getattr(config, "CONTEXT_ASSEMBLY_MODE", "legacy")
+        if mode == "new":
+            result = assembler.assemble(
+                session_context,
+                memory_messages=memory_messages,
+                knowledge_messages=knowledge_messages,
+                skill_messages=skill_messages,
+                policy_messages=policy_messages,
+                assembly_mode="new",
+                compression_mode=getattr(config, "CONTEXT_COMPRESSION_MODE", "diagnose"),
+            )
+        else:
+            result = assembler.diagnose_existing(
+                legacy_context,
+                session_messages=session_context,
+                memory_messages=memory_messages,
+                knowledge_messages=knowledge_messages,
+                skill_messages=skill_messages,
+                policy_messages=policy_messages,
+                assembly_mode="legacy",
+            )
+        self._emit_trace(
+            event_sink,
+            trace_id,
+            "context_assembled",
+            level="debug",
+            message=f"Context assembled with {result.diagnostics.assembly_mode} path",
+            **result.diagnostics.to_trace_fields(),
+        )
+        if result.diagnostics.compressed:
+            self._emit_trace(
+                event_sink,
+                trace_id,
+                "context_compressed",
+                level="debug",
+                message="Context was reduced to the configured budget",
+                original_char_count=result.diagnostics.original_char_count,
+                final_char_count=result.diagnostics.char_count,
+                removed_message_count=result.diagnostics.removed_message_count,
+                removed_char_count=result.diagnostics.removed_char_count,
+                removed_by_source=result.diagnostics.removed_by_source,
+                over_budget=result.diagnostics.over_budget,
+            )
+        return result.messages
+
+    def chat(
+        self,
+        user_input: str,
+        allow_behavior_memory: bool = True,
+        allow_l0: bool = False,
+        event_sink=None,
+        confirmation_owner: Optional[str] = None,
+    ) -> Generator[str, None, None]:
         """
         处理用户输入，生成回复，并管理记忆
         包含：RAG、Context构建、Tool Call、流式生成
@@ -583,6 +762,9 @@ class EchoAgent:
             self.memory.add_l2_event(event, max_items=self.l2_max_items)
 
         context = self.memory.get_context()
+        session_context = copy.deepcopy(context)
+        behavior_msg = None
+        rag_msg = None
 
         behavior_prompt = self._build_layered_memory_prompt(user_input, allow_behavior_memory, allow_l0=allow_l0)
         if behavior_prompt:
@@ -600,6 +782,12 @@ class EchoAgent:
             "4. **格式**：先 <thought> 后 <response>。\n"
             "5. **事实**：客观事实（时间/剪贴板/文件）必须用工具，严禁编造操作结果。"
         )
+        agent_runtime_mode = getattr(self, "runtime_mode", RuntimeMode.CHAT)
+        if agent_runtime_mode == RuntimeMode.BACKGROUND:
+            reinforcement_content += (
+                "\n6. **后台任务**：只完成本次明确任务；只使用当前注册的只读工具；"
+                "不要修改长期记忆，不要创建其他任务，最终返回可直接交付的结果。"
+            )
         reinforcement_prompt = {
             "role": "system",
             "content": reinforcement_content
@@ -632,9 +820,41 @@ class EchoAgent:
                 else:
                     context.append(rag_msg)
 
-        tool_info = self._run_tool_loop(context, event_sink=event_sink, trace_id=trace_id)
+        approved_learning = self._approved_learning_context(event_sink, trace_id)
+        for approved_message in (
+            approved_learning.memory_messages + approved_learning.skill_messages
+        ):
+            if context and context[-1].get("role") == "user":
+                context.insert(-1, approved_message)
+            else:
+                context.append(approved_message)
+
+        context = self._finalize_context_assembly(
+            session_context=session_context,
+            legacy_context=context,
+            memory_messages=(
+                ([behavior_msg] if behavior_msg else [])
+                + approved_learning.memory_messages
+            ),
+            knowledge_messages=[rag_msg] if rag_msg else [],
+            policy_messages=[reinforcement_prompt],
+            skill_messages=approved_learning.skill_messages,
+            event_sink=event_sink,
+            trace_id=trace_id,
+        )
+
+        tool_info = self._run_tool_loop(
+            context,
+            event_sink=event_sink,
+            trace_id=trace_id,
+            confirmation_owner=confirmation_owner,
+            chat_started_at=start_time,
+            runtime_mode=agent_runtime_mode,
+        )
         if tool_info:
             print(f"[trace:{trace_id}] tool_check tool_calls={tool_info.get('tool_calls')}")
+            if tool_info.get("pending_confirmation"):
+                return
             text_response = tool_info.get("text_response")
             if text_response is not None:
                 text_response = self._clean_non_stream_response(str(text_response))
@@ -1093,6 +1313,10 @@ class EchoAgent:
             "read_vault_page": "read",
             "search_web": "search",
             "scrape_web_page": "scrape",
+            "propose_learning_candidate": "propose",
+            "search_tools": "discover",
+            "search_conversation_history": "search",
+            "search_approved_learning": "search",
             "GetCurrentTime": "read",
             "ProjectHistory": "read",
         }
@@ -1213,6 +1437,43 @@ class EchoAgent:
             payload["error_type"] = error_type or self._classify_tool_error(message)
         return payload
 
+    def _trace_tool_result_fields(self, tool_name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        base = {
+            key: payload.get(key)
+            for key in ("ok", "tool", "action", "error_type", "count")
+            if key in payload
+        }
+        if tool_name == "search_tools":
+            base["matched_tools"] = [
+                item.get("name")
+                for item in payload.get("matches", [])
+                if isinstance(item, dict) and item.get("name")
+            ]
+            return base
+        if tool_name == "search_conversation_history":
+            base["results"] = [
+                {
+                    "source_ref": item.get("source_ref"),
+                    "role": item.get("role"),
+                    "score": item.get("score"),
+                }
+                for item in payload.get("results", [])
+                if isinstance(item, dict)
+            ]
+            return base
+        if tool_name == "search_approved_learning":
+            base["results"] = [
+                {
+                    "id": item.get("id"),
+                    "kind": item.get("kind"),
+                    "score": item.get("score"),
+                }
+                for item in payload.get("results", [])
+                if isinstance(item, dict)
+            ]
+            return base
+        return {key: value for key, value in payload.items() if key != "message"}
+
     def _trace_timestamp(self) -> str:
         return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -1267,147 +1528,563 @@ class EchoAgent:
     def _run_tool_calls(self, context, user_input: str = ""):
         return self._run_tool_loop(context)
 
-    def _run_tool_loop(self, context, max_tool_rounds: int = 5, event_sink=None, trace_id: Optional[str] = None):
-        tools_schema = [t.to_dict() for t in self.tools.get_all_tools()]
-        if not tools_schema:
+    def _ensure_confirmation_state(self):
+        if not hasattr(self, "_pending_confirmations"):
+            self._pending_confirmations = {}
+        if not hasattr(self, "_confirmation_lock"):
+            self._confirmation_lock = threading.RLock()
+
+    def _confirmation_target(self, kwargs: Dict[str, Any]) -> Optional[str]:
+        for key in ("path", "window_title"):
+            value = kwargs.get(key)
+            if value is not None:
+                return str(self._sanitize_trace_value(str(value), key=key, limit=160))
+        return None
+
+    def _confirmation_payload(
+        self,
+        confirmation_id: str,
+        tool_name: str,
+        kwargs: Dict[str, Any],
+        expires_at: float,
+    ) -> Dict[str, Any]:
+        tool = self.tools.get_tool(tool_name)
+        metadata = tool.metadata
+        payload = {
+            "type": "tool_confirmation_required",
+            "confirmation_id": confirmation_id,
+            "tool": tool_name,
+            "action": self._tool_action(tool_name),
+            "risk_level": metadata.risk_level.value,
+            "access": sorted(item.value for item in metadata.access),
+            "message": f"Echo 请求执行受保护工具 {tool_name}",
+            "expires_at": datetime.fromtimestamp(expires_at, timezone.utc)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z"),
+        }
+        target = self._confirmation_target(kwargs)
+        if target:
+            payload["target"] = target
+        return payload
+
+    def _request_tool_confirmation(
+        self,
+        state: ToolLoopContinuation,
+        call: FrozenToolCall,
+        kwargs: Dict[str, Any],
+        event_sink,
+    ) -> Dict[str, Any]:
+        self._ensure_confirmation_state()
+        now = time.monotonic()
+        expires_at = now + int(config.TOOL_CONFIRMATION_TIMEOUT_SECONDS)
+        confirmation_id = secrets.token_urlsafe(24)
+        public_payload = self._confirmation_payload(
+            confirmation_id,
+            call.name,
+            kwargs,
+            time.time() + int(config.TOOL_CONFIRMATION_TIMEOUT_SECONDS),
+        )
+        pending = PendingToolConfirmation(
+            confirmation_id=confirmation_id,
+            owner_id=str(state.confirmation_owner),
+            tool_name=call.name,
+            tool_call_id=call.call_id,
+            frozen_kwargs=copy.deepcopy(kwargs),
+            created_at=now,
+            expires_at=expires_at,
+            continuation=state,
+            public_payload=public_payload,
+        )
+        with self._confirmation_lock:
+            self._pending_confirmations[confirmation_id] = pending
+
+        self._emit_trace(
+            event_sink,
+            state.trace_id,
+            "tool_confirmation_required",
+            level="warning",
+            message=f"{call.name} is waiting for user confirmation",
+            tool=call.name,
+            action=self._tool_action(call.name),
+            risk_level=self.tools.get_tool(call.name).metadata.risk_level.value,
+            access=sorted(item.value for item in self.tools.get_tool(call.name).metadata.access),
+            target=public_payload.get("target"),
+            expires_in_seconds=int(config.TOOL_CONFIRMATION_TIMEOUT_SECONDS),
+        )
+        if event_sink is not None:
+            event_sink(copy.deepcopy(public_payload))
+        return public_payload
+
+    def _take_confirmation(
+        self,
+        confirmation_id: str,
+        owner_id: str,
+        approved: bool,
+    ) -> tuple[PendingToolConfirmation, ConfirmationResolution]:
+        self._ensure_confirmation_state()
+        with self._confirmation_lock:
+            pending = self._pending_confirmations.get(confirmation_id)
+            if pending is None:
+                raise ConfirmationLookupError(
+                    "confirmation_not_found",
+                    "确认请求不存在、已处理或已失效",
+                )
+            if pending.owner_id != owner_id:
+                raise ConfirmationLookupError(
+                    "confirmation_owner_mismatch",
+                    "该确认请求不属于当前连接",
+                )
+            self._pending_confirmations.pop(confirmation_id, None)
+
+        expired = time.monotonic() > pending.expires_at
+        return pending, ConfirmationResolution(
+            tool_call_id=pending.tool_call_id,
+            approved=bool(approved) and not expired,
+            frozen_kwargs=copy.deepcopy(pending.frozen_kwargs),
+            error_type="confirmation_expired" if expired else (
+                None if approved else "confirmation_denied"
+            ),
+        )
+
+    def cancel_pending_confirmations(self, owner_id: str) -> int:
+        self._ensure_confirmation_state()
+        with self._confirmation_lock:
+            confirmation_ids = [
+                confirmation_id
+                for confirmation_id, pending in self._pending_confirmations.items()
+                if pending.owner_id == owner_id
+            ]
+            for confirmation_id in confirmation_ids:
+                self._pending_confirmations.pop(confirmation_id, None)
+        return len(confirmation_ids)
+
+    def has_pending_confirmation(self, owner_id: str) -> bool:
+        self._ensure_confirmation_state()
+        with self._confirmation_lock:
+            return any(
+                pending.owner_id == owner_id
+                for pending in self._pending_confirmations.values()
+            )
+
+    def cancel_all_pending_confirmations(self) -> int:
+        self._ensure_confirmation_state()
+        with self._confirmation_lock:
+            count = len(self._pending_confirmations)
+            self._pending_confirmations.clear()
+        return count
+
+    def _record_tool_result(
+        self,
+        state: ToolLoopContinuation,
+        call: FrozenToolCall,
+        kwargs: Optional[Dict[str, Any]],
+        result,
+        ok: bool,
+        error_type: Optional[str],
+        event_sink,
+    ) -> Dict[str, Any]:
+        import json
+
+        tool_payload = self._build_tool_payload(call.name, kwargs, result, ok, error_type)
+        trace_tool_payload = self._trace_tool_result_fields(call.name, tool_payload)
+        self._emit_trace(
+            event_sink,
+            state.trace_id,
+            "tool_result",
+            level="info" if ok else "error",
+            message=tool_payload.get("message", ""),
+            **trace_tool_payload,
+        )
+        if call.name == "search_tools" and ok:
+            discovered_names = []
+            for match in tool_payload.get("matches", []):
+                if not isinstance(match, dict):
+                    continue
+                name = str(match.get("name") or "")
+                if name and self.tools.get_tool(name) is not None:
+                    state.exposed_tool_names.add(name)
+                    discovered_names.append(name)
+            self._emit_trace(
+                event_sink,
+                state.trace_id,
+                "tool_discovery",
+                message="Tool catalog search expanded available schemas",
+                mode=state.discovery_mode,
+                round=state.next_round,
+                result_count=len(discovered_names),
+                discovered_tools=discovered_names,
+            )
+        elif call.name == "search_conversation_history":
+            safe_results = trace_tool_payload.get("results", [])
+            self._emit_trace(
+                event_sink,
+                state.trace_id,
+                "conversation_retrieval",
+                level="info" if ok else "error",
+                message="Conversation history search completed",
+                ok=ok,
+                result_count=len(safe_results),
+                results=safe_results,
+                error_type=tool_payload.get("error_type"),
+            )
+        elif call.name == "search_approved_learning":
+            safe_results = trace_tool_payload.get("results", [])
+            self._emit_trace(
+                event_sink,
+                state.trace_id,
+                "approved_learning_retrieval",
+                level="info" if ok else "error",
+                message="Approved learning search completed",
+                ok=ok,
+                result_count=len(safe_results),
+                results=safe_results,
+                error_type=tool_payload.get("error_type"),
+            )
+        if call.name == "propose_learning_candidate" and ok:
+            self._emit_trace(
+                event_sink,
+                state.trace_id,
+                "learning_candidate_created",
+                message="Learning candidate is awaiting review",
+                candidate_id=tool_payload.get("candidate_id"),
+                kind=tool_payload.get("kind"),
+                status=tool_payload.get("status"),
+                duplicate=bool(tool_payload.get("duplicate")),
+            )
+        state.context.append(
+            {
+                "role": "tool",
+                "tool_call_id": call.call_id,
+                "content": json.dumps(tool_payload, ensure_ascii=False),
+            }
+        )
+        state.executed_tools.append(
+            {
+                "tool": call.name,
+                "kwargs": kwargs,
+                "result": result,
+                "payload": tool_payload,
+            }
+        )
+        return tool_payload
+
+    def _continue_tool_loop(
+        self,
+        state: ToolLoopContinuation,
+        event_sink=None,
+        resolution: Optional[ConfirmationResolution] = None,
+    ):
+        while state.next_round < state.max_tool_rounds or state.pending_calls:
+            while state.pending_call_index < len(state.pending_calls):
+                call = state.pending_calls[state.pending_call_index]
+                resolved_call = resolution is not None and resolution.tool_call_id == call.call_id
+                if resolved_call:
+                    kwargs = copy.deepcopy(resolution.frozen_kwargs)
+                    arg_error = None
+                else:
+                    kwargs, arg_error = self._parse_tool_arguments(call.raw_arguments)
+
+                tool_instance = self.tools.get_tool(call.name)
+                tool_is_exposed = call.name in state.exposed_tool_names
+                exposed_in_order = [
+                    tool.name
+                    for tool in self.tools.get_all_tools()
+                    if tool.name in state.exposed_tool_names
+                ]
+                if not resolved_call:
+                    tool_call_trace = {
+                        "tool": call.name,
+                        "action": self._tool_action(call.name),
+                        "round": state.next_round,
+                        "tool_call_id": call.call_id,
+                    }
+                    if call.name not in {
+                        "propose_learning_candidate",
+                        "search_tools",
+                        "search_conversation_history",
+                        "search_approved_learning",
+                    }:
+                        tool_call_trace["arguments"] = (
+                            kwargs if kwargs is not None else call.raw_arguments
+                        )
+                    self._emit_trace(
+                        event_sink,
+                        state.trace_id,
+                        "tool_call",
+                        message=f"{call.name} call requested",
+                        **tool_call_trace,
+                    )
+
+                decision = None
+                if tool_instance is not None and tool_is_exposed and not resolved_call:
+                    policy = getattr(self, "tool_policy", None) or CompatibilityToolPolicy()
+                    decision = policy.evaluate(tool_instance, runtime_mode=state.runtime_mode)
+                    self._emit_trace(
+                        event_sink,
+                        state.trace_id,
+                        "capability_policy",
+                        message=f"{call.name} evaluated by capability policy",
+                        **decision.to_trace_fields(tool_instance),
+                    )
+
+                if tool_instance is None:
+                    result = (
+                        f"工具 {call.name} 不存在。"
+                        + (
+                            "请先使用 search_tools 查找可用 canonical 工具。"
+                            if state.discovery_mode == "search"
+                            else "可用工具：" + ", ".join(exposed_in_order)
+                        )
+                    )
+                    ok = False
+                    error_type = "unknown_tool"
+                elif not tool_is_exposed:
+                    result = (
+                        f"工具 {call.name} 尚未通过本轮发现。"
+                        "请先使用 search_tools，再调用其返回的 canonical name。"
+                    )
+                    ok = False
+                    error_type = "tool_not_discovered"
+                elif kwargs is None:
+                    result = arg_error or "Invalid tool arguments"
+                    ok = False
+                    error_type = "invalid_arguments"
+                elif resolved_call and not resolution.approved:
+                    error_type = resolution.error_type or "confirmation_denied"
+                    result = (
+                        "工具确认已过期，未执行该操作。"
+                        if error_type == "confirmation_expired"
+                        else "用户拒绝了该工具操作，未执行。"
+                    )
+                    ok = False
+                    self._emit_trace(
+                        event_sink,
+                        state.trace_id,
+                        "tool_confirmation_resolved",
+                        level="warning",
+                        message=f"{call.name} confirmation was not approved",
+                        tool=call.name,
+                        action=self._tool_action(call.name),
+                        outcome=error_type,
+                    )
+                elif resolved_call:
+                    self._emit_trace(
+                        event_sink,
+                        state.trace_id,
+                        "tool_confirmation_resolved",
+                        message=f"{call.name} was approved once",
+                        tool=call.name,
+                        action=self._tool_action(call.name),
+                        outcome="approved",
+                    )
+                    try:
+                        result = tool_instance.execute(**kwargs)
+                        ok, error_type = self._tool_result_status(result)
+                    except Exception as e:
+                        result = f"执行 {call.name} 时出错：{str(e)}"
+                        ok = False
+                        error_type = "execution_exception"
+                elif decision is not None and not decision.allowed and decision.requires_confirmation:
+                    if not state.confirmation_owner:
+                        result = "当前运行模式无法请求用户确认，未执行该工具。"
+                        ok = False
+                        error_type = "confirmation_unavailable"
+                    else:
+                        public_payload = self._request_tool_confirmation(
+                            state,
+                            call,
+                            kwargs,
+                            event_sink,
+                        )
+                        return {
+                            "tool_calls": state.total_tool_calls,
+                            "executed_tools": state.executed_tools,
+                            "text_response": None,
+                            "pending_confirmation": public_payload,
+                        }
+                elif decision is not None and not decision.allowed:
+                    result = "该工具不允许在当前运行模式执行。"
+                    ok = False
+                    error_type = "runtime_mode_denied"
+                else:
+                    try:
+                        result = tool_instance.execute(**kwargs)
+                        ok, error_type = self._tool_result_status(result)
+                    except Exception as e:
+                        result = f"执行 {call.name} 时出错：{str(e)}"
+                        ok = False
+                        error_type = "execution_exception"
+
+                self._record_tool_result(
+                    state,
+                    call,
+                    kwargs,
+                    result,
+                    ok,
+                    error_type,
+                    event_sink,
+                )
+                state.pending_call_index += 1
+                if resolved_call:
+                    resolution = None
+
+            if state.pending_calls:
+                state.pending_calls = []
+                state.pending_call_index = 0
+                if not state.post_tool_prompt_added:
+                    state.context.append(
+                        {
+                            "role": "system",
+                            "content": (
+                                self._build_post_tool_response_prompt()
+                                + "\n\n"
+                                + self._build_learning_post_tool_prompt()
+                            ),
+                        }
+                    )
+                    state.post_tool_prompt_added = True
+
+            if state.next_round >= state.max_tool_rounds:
+                break
+
+            registered_tools = self.tools.get_all_tools()
+            round_index = state.next_round
+            tools_schema = [
+                tool.to_dict()
+                for tool in registered_tools
+                if tool.name in state.exposed_tool_names
+            ]
+            exposed_in_order = [
+                tool.name for tool in registered_tools if tool.name in state.exposed_tool_names
+            ]
+            self._emit_trace(
+                event_sink,
+                state.trace_id,
+                "tool_schema_exposure",
+                level="debug",
+                message="Tool schemas prepared for model decision",
+                mode=state.discovery_mode,
+                round=round_index + 1,
+                exposed_count=len(exposed_in_order),
+                exposed_tools=exposed_in_order,
+            )
+            llm_start = time.monotonic()
+            self._emit_trace(
+                event_sink,
+                state.trace_id,
+                "llm_request",
+                message="Requesting model tool decision",
+                model=getattr(config, "PRIMARY_MODEL_NAME", ""),
+                round=round_index + 1,
+                mode="tools",
+            )
+            tool_call_result = self.llm.chat_completion_with_tools(
+                state.context,
+                tools=tools_schema,
+                tool_choice=None,
+            )
+            if tool_call_result is None:
+                return None
+
+            tool_calls = list(getattr(tool_call_result, "tool_calls", None) or [])
+            self._emit_trace(
+                event_sink,
+                state.trace_id,
+                "llm_response",
+                message="Model tool decision received",
+                model=getattr(config, "PRIMARY_MODEL_NAME", ""),
+                round=round_index + 1,
+                tool_calls_count=len(tool_calls),
+                elapsed_ms=int((time.monotonic() - llm_start) * 1000),
+            )
+            state.next_round += 1
+            if not tool_calls:
+                return {
+                    "tool_calls": state.total_tool_calls,
+                    "executed_tools": state.executed_tools,
+                    "text_response": getattr(tool_call_result, "content", "") or "",
+                }
+
+            state.total_tool_calls += len(tool_calls)
+            state.context.append(self._assistant_tool_call_message(tool_call_result, tool_calls))
+            state.pending_calls = [
+                FrozenToolCall(
+                    call_id=getattr(tool_call, "id", "") or f"call_{round_index}_{index}",
+                    name=getattr(getattr(tool_call, "function", None), "name", ""),
+                    raw_arguments=copy.deepcopy(
+                        getattr(getattr(tool_call, "function", None), "arguments", None)
+                    ),
+                )
+                for index, tool_call in enumerate(tool_calls)
+            ]
+            state.pending_call_index = 0
+
+        state.context.append(
+            {
+                "role": "system",
+                "content": "工具调用轮次已达到上限。请停止调用工具，基于已有工具结果用自然语言向用户说明当前状态和下一步建议。",
+            }
+        )
+        self._emit_trace(
+            event_sink,
+            state.trace_id,
+            "tool_loop_limit",
+            level="error",
+            message="Tool loop reached max rounds",
+            max_tool_rounds=state.max_tool_rounds,
+            tool_calls=state.total_tool_calls,
+        )
+        return {
+            "tool_calls": state.total_tool_calls,
+            "executed_tools": state.executed_tools,
+            "text_response": "工具调用次数过多，已停止继续执行。请确认要继续做什么。",
+        }
+
+    def _run_tool_loop(
+        self,
+        context,
+        max_tool_rounds: int = 5,
+        event_sink=None,
+        trace_id: Optional[str] = None,
+        runtime_mode="chat",
+        confirmation_owner: Optional[str] = None,
+        chat_started_at: Optional[float] = None,
+    ):
+        registered_tools = self.tools.get_all_tools()
+        if not registered_tools:
             return None
+        discovery_mode = getattr(config, "TOOL_DISCOVERY_MODE", "full")
+        if discovery_mode == "search" and self.tools.get_tool("search_tools") is not None:
+            exposed_tool_names = {"search_tools"}
+        else:
+            discovery_mode = "full"
+            exposed_tool_names = {tool.name for tool in registered_tools}
 
         tool_context = context
-        tool_selection_prompt = {"role": "system", "content": self._build_tool_selection_prompt()}
+        tool_selection_prompt = {
+            "role": "system",
+            "content": (
+                self._build_tool_selection_prompt()
+                + "\n\n"
+                + self._build_learning_tool_selection_prompt()
+            ),
+        }
         if tool_context and tool_context[-1].get("role") == "user":
             tool_context.insert(-1, tool_selection_prompt)
         else:
             tool_context.append(tool_selection_prompt)
-        post_tool_prompt_added = False
-        total_tool_calls = 0
-        executed_tools = []
-
         try:
-            import json
-            import time
-            available_tools = ", ".join(tool.name for tool in self.tools.get_all_tools())
-            for round_index in range(max_tool_rounds):
-                llm_start = time.monotonic()
-                self._emit_trace(
-                    event_sink,
-                    trace_id or "",
-                    "llm_request",
-                    message="Requesting model tool decision",
-                    model=getattr(config, "PRIMARY_MODEL_NAME", ""),
-                    round=round_index + 1,
-                    mode="tools",
-                )
-                tool_call_result = self.llm.chat_completion_with_tools(
-                    tool_context,
-                    tools=tools_schema,
-                    tool_choice=None,
-                )
-                if tool_call_result is None:
-                    return None
-
-                tool_calls = list(getattr(tool_call_result, 'tool_calls', None) or [])
-                self._emit_trace(
-                    event_sink,
-                    trace_id or "",
-                    "llm_response",
-                    message="Model tool decision received",
-                    model=getattr(config, "PRIMARY_MODEL_NAME", ""),
-                    round=round_index + 1,
-                    tool_calls_count=len(tool_calls),
-                    elapsed_ms=int((time.monotonic() - llm_start) * 1000),
-                )
-                if not tool_calls:
-                    return {
-                        "tool_calls": total_tool_calls,
-                        "executed_tools": executed_tools,
-                        "text_response": getattr(tool_call_result, "content", "") or "",
-                    }
-
-                total_tool_calls += len(tool_calls)
-                tool_context.append(self._assistant_tool_call_message(tool_call_result, tool_calls))
-
-                for call_index, tool_call in enumerate(tool_calls):
-                    function = getattr(tool_call, "function", None)
-                    function_name = getattr(function, "name", "")
-                    raw_arguments = getattr(function, "arguments", None)
-                    kwargs, arg_error = self._parse_tool_arguments(raw_arguments)
-                    call_id = getattr(tool_call, "id", "") or f"call_{round_index}_{call_index}"
-                    tool_instance = self.tools.get_tool(function_name)
-                    self._emit_trace(
-                        event_sink,
-                        trace_id or "",
-                        "tool_call",
-                        message=f"{function_name} call requested",
-                        tool=function_name,
-                        action=self._tool_action(function_name),
-                        round=round_index + 1,
-                        tool_call_id=call_id,
-                        arguments=kwargs if kwargs is not None else raw_arguments,
-                    )
-
-                    if tool_instance is None:
-                        result = f"工具 {function_name} 不存在。可用工具：{available_tools}"
-                        ok = False
-                        error_type = "unknown_tool"
-                    elif kwargs is None:
-                        result = arg_error or "Invalid tool arguments"
-                        ok = False
-                        error_type = "invalid_arguments"
-                    else:
-                        try:
-                            result = tool_instance.execute(**kwargs)
-                            ok, error_type = self._tool_result_status(result)
-                        except Exception as e:
-                            result = f"执行 {function_name} 时出错：{str(e)}"
-                            ok = False
-                            error_type = "execution_exception"
-
-                    tool_payload = self._build_tool_payload(function_name, kwargs, result, ok, error_type)
-                    trace_tool_payload = {key: value for key, value in tool_payload.items() if key != "message"}
-                    self._emit_trace(
-                        event_sink,
-                        trace_id or "",
-                        "tool_result",
-                        level="info" if ok else "error",
-                        message=tool_payload.get("message", ""),
-                        **trace_tool_payload,
-                    )
-                    tool_context.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": json.dumps(tool_payload, ensure_ascii=False)
-                    })
-                    executed_tools.append({
-                        "tool": function_name,
-                        "kwargs": kwargs,
-                        "result": result,
-                        "payload": tool_payload,
-                    })
-
-                if not post_tool_prompt_added:
-                    tool_context.append({"role": "system", "content": self._build_post_tool_response_prompt()})
-                    post_tool_prompt_added = True
-
-            tool_context.append({
-                "role": "system",
-                "content": "工具调用轮次已达到上限。请停止调用工具，基于已有工具结果用自然语言向用户说明当前状态和下一步建议。"
-            })
-
-            self._emit_trace(
-                event_sink,
-                trace_id or "",
-                "tool_loop_limit",
-                level="error",
-                message="Tool loop reached max rounds",
+            state = ToolLoopContinuation(
+                context=tool_context,
+                discovery_mode=discovery_mode,
+                exposed_tool_names=exposed_tool_names,
                 max_tool_rounds=max_tool_rounds,
-                tool_calls=total_tool_calls,
+                runtime_mode=str(getattr(runtime_mode, "value", runtime_mode)),
+                trace_id=trace_id or "",
+                confirmation_owner=confirmation_owner,
+                chat_started_at=chat_started_at,
             )
-
-            return {
-                "tool_calls": total_tool_calls,
-                "executed_tools": executed_tools,
-                "text_response": "工具调用次数过多，已停止继续执行。请确认要继续做什么。",
-            }
+            return self._continue_tool_loop(state, event_sink=event_sink)
         except Exception as e:
             print(f"Tool loop failed: {e}")
             self._emit_trace(
@@ -1423,6 +2100,47 @@ class EchoAgent:
                 "executed_tools": [],
                 "text_response": None,
             }
+
+    def resolve_tool_confirmation(
+        self,
+        confirmation_id: str,
+        approved: bool,
+        owner_id: str,
+        event_sink=None,
+    ) -> Generator[str, None, None]:
+        pending, resolution = self._take_confirmation(
+            confirmation_id,
+            owner_id,
+            approved,
+        )
+        result = self._continue_tool_loop(
+            pending.continuation,
+            event_sink=event_sink,
+            resolution=resolution,
+        )
+        if result is None or result.get("pending_confirmation"):
+            return
+
+        text_response = result.get("text_response")
+        if text_response is None:
+            return
+        text_response = self._clean_non_stream_response(str(text_response))
+        if pending.continuation.chat_started_at is not None:
+            self.memory.add_message("assistant", text_response)
+            self._run_async_summary()
+        elapsed_ms = 0
+        if pending.continuation.chat_started_at is not None:
+            elapsed_ms = int((time.monotonic() - pending.continuation.chat_started_at) * 1000)
+        self._emit_trace(
+            event_sink,
+            pending.continuation.trace_id,
+            "chat_end",
+            message="Chat request finished after tool confirmation",
+            elapsed_ms=elapsed_ms,
+            response_chars=len(text_response),
+            tool_calls=result.get("tool_calls", 0),
+        )
+        yield text_response
     
     def get_history(self):
         return self.memory.load_history()

@@ -1,4 +1,12 @@
-from core.tools.base import BaseTool
+from core.tools.base import (
+    AccessCategory,
+    BaseTool,
+    RiskLevel,
+    RuntimeMode,
+    ToolMetadata,
+    Toolset,
+    build_tool_metadata,
+)
 from config import config
 import os
 import subprocess
@@ -10,7 +18,11 @@ class ProjectHistoryTool(BaseTool):
             "项目历史记录工具。用于查询项目的最近变更和 Git 提交记录。"
             "当用户询问'最近更新了什么'或'你都知道哪些新功能'时，请使用此工具查看实际的代码变更记录。"
         )
-        super().__init__("ProjectHistory", description)
+        super().__init__(
+            "ProjectHistory",
+            description,
+            build_tool_metadata(Toolset.CORE, RiskLevel.LOW, AccessCategory.READ),
+        )
 
     def execute(self, **kwargs):
         try:
@@ -38,7 +50,17 @@ class VisionCapabilityTool(BaseTool):
             "允许你'看到'用户发送的图片。当接收到图片时，系统会自动调用此模块将图片转换为文本描述注入你的上下文。"
             "因此，你可以回答关于图片内容的问题，就像你亲眼看到一样。"
         )
-        super().__init__("VisionModule", description)
+        super().__init__(
+            "VisionModule",
+            description,
+            build_tool_metadata(
+                Toolset.CORE,
+                RiskLevel.LOW,
+                AccessCategory.READ,
+                AccessCategory.EXTERNAL,
+                allowed_modes=(RuntimeMode.CHAT, RuntimeMode.OBSERVER),
+            ),
+        )
 
     def execute(self, **kwargs):
         return "这是被动触发的能力，当检测到图片输入时自动执行。"
@@ -53,7 +75,16 @@ class TTSCapabilityTool(BaseTool):
             "你的回复会被自动转换为语音播放给用户。你不需要做任何特殊操作，只需要正常对话。"
             "如果用户问起你的声音，你可以基于这个信息回答（例如：'我现在用的是晓伊的声音'）。"
         )
-        super().__init__("TTSModule", description)
+        super().__init__(
+            "TTSModule",
+            description,
+            build_tool_metadata(
+                Toolset.CORE,
+                RiskLevel.LOW,
+                AccessCategory.CONTROL,
+                allowed_modes=(RuntimeMode.CHAT, RuntimeMode.OBSERVER),
+            ),
+        )
 
     def execute(self, **kwargs):
         return "这是被动触发的能力，每次回复生成后自动执行。"
@@ -67,7 +98,11 @@ class MemoryCapabilityTool(BaseTool):
             "这意味着你拥有'无限'的记忆长度，但对久远的细节可能只记得大概轮廓。"
             "对话记录会保存在本地，重启后依然记得。"
         )
-        super().__init__("MemorySystem", description)
+        super().__init__(
+            "MemorySystem",
+            description,
+            build_tool_metadata(Toolset.CORE, RiskLevel.LOW, AccessCategory.READ),
+        )
 
     def execute(self, **kwargs):
         return "这是后台自动运行的能力。"
@@ -87,7 +122,11 @@ class SystemSelfAwarenessTool(BaseTool):
             "3. **响应优化**：后端已部署'智能 Safe Window'机制，支持零延迟流式输出。\n"
             "请基于这些升级，展现出更自信、更具表现力的人格特质。"
         )
-        super().__init__("SystemSelfAwareness", description)
+        super().__init__(
+            "SystemSelfAwareness",
+            description,
+            build_tool_metadata(Toolset.CORE, RiskLevel.LOW, AccessCategory.READ),
+        )
 
     def execute(self, **kwargs):
         return (
@@ -103,7 +142,16 @@ class SystemSelfAwarenessTool(BaseTool):
 class GetCurrentTimeTool(BaseTool):
     def __init__(self):
         description = "获取当前系统时间。当用户询问'现在几点了'或'今天是几号'时，使用此工具。"
-        super().__init__("GetCurrentTime", description)
+        super().__init__(
+            "GetCurrentTime",
+            description,
+            build_tool_metadata(
+                Toolset.CORE,
+                RiskLevel.LOW,
+                AccessCategory.READ,
+                allowed_modes=(RuntimeMode.CHAT, RuntimeMode.BACKGROUND),
+            ),
+        )
 
     def execute(self, **kwargs):
         from datetime import datetime
@@ -115,10 +163,10 @@ class GetCurrentTimeTool(BaseTool):
 class LocalTextToolBase(BaseTool):
     max_read_chars = 4000
 
-    def __init__(self, name: str, description: str):
+    def __init__(self, name: str, description: str, metadata: ToolMetadata):
         self.workspace_root = os.path.abspath(config.WORKSPACE_ROOT)
         os.makedirs(self.workspace_root, exist_ok=True)
-        super().__init__(name, description)
+        super().__init__(name, description, metadata)
 
     def _is_within_workspace(self, target_path: str) -> bool:
         try:
@@ -159,7 +207,11 @@ class CreateTextFileTool(LocalTextToolBase):
             "创建一个新的 .txt 文本文件。仅允许相对路径，文件位于 Echo 工作区内。"
             "如果未提供 .txt 后缀会自动补齐；文件已存在时不会覆盖。"
         )
-        super().__init__("create_text_file", description)
+        super().__init__(
+            "create_text_file",
+            description,
+            build_tool_metadata(Toolset.LOCAL_FILES, RiskLevel.MEDIUM, AccessCategory.WRITE),
+        )
 
     def to_dict(self):
         return {
@@ -197,7 +249,16 @@ class WriteTextFileTool(LocalTextToolBase):
             "如果未提供 .txt 后缀会自动补齐；会创建必要的父目录。"
             "仅在需要替换整个文件内容时使用；不要用于追加内容。"
         )
-        super().__init__("write_text_file", description)
+        super().__init__(
+            "write_text_file",
+            description,
+            build_tool_metadata(
+                Toolset.LOCAL_FILES,
+                RiskLevel.MEDIUM,
+                AccessCategory.WRITE,
+                requires_confirmation=True,
+            ),
+        )
 
     def to_dict(self):
         return {
@@ -236,7 +297,11 @@ class AppendTextFileTool(LocalTextToolBase):
             "如果未提供 .txt 后缀会自动补齐；文件不存在时会创建；已有内容末尾没有换行时会先补换行。"
             "用于在保留原有内容的前提下新增内容；用户要求加入、补充、追加内容时使用。"
         )
-        super().__init__("append_text_file", description)
+        super().__init__(
+            "append_text_file",
+            description,
+            build_tool_metadata(Toolset.LOCAL_FILES, RiskLevel.MEDIUM, AccessCategory.WRITE),
+        )
 
     def to_dict(self):
         return {
@@ -282,7 +347,16 @@ class ReadTextFileTool(LocalTextToolBase):
             "读取 Echo 工作区内的 .txt 文本文件。仅允许相对路径，并限制返回长度。"
             "此工具只查看内容，不会创建、写入或追加文件。"
         )
-        super().__init__("read_text_file", description)
+        super().__init__(
+            "read_text_file",
+            description,
+            build_tool_metadata(
+                Toolset.LOCAL_FILES,
+                RiskLevel.LOW,
+                AccessCategory.READ,
+                allowed_modes=(RuntimeMode.CHAT, RuntimeMode.BACKGROUND),
+            ),
+        )
 
     def to_dict(self):
         return {
@@ -321,7 +395,16 @@ class ReadTextFileTool(LocalTextToolBase):
 class CopyToClipboardTool(BaseTool):
     def __init__(self):
         description = "将文本复制到系统剪贴板。必须提供 content，失败时返回真实错误。"
-        super().__init__("copy_to_clipboard", description)
+        super().__init__(
+            "copy_to_clipboard",
+            description,
+            build_tool_metadata(
+                Toolset.CLIPBOARD,
+                RiskLevel.MEDIUM,
+                AccessCategory.WRITE,
+                AccessCategory.CONTROL,
+            ),
+        )
 
     def to_dict(self):
         return {
@@ -353,7 +436,17 @@ class CopyToClipboardTool(BaseTool):
 class ReadClipboardTool(BaseTool):
     def __init__(self):
         description = "读取系统剪贴板中的文本内容。失败时返回真实错误，不编造剪贴板内容。"
-        super().__init__("read_clipboard", description)
+        super().__init__(
+            "read_clipboard",
+            description,
+            build_tool_metadata(
+                Toolset.CLIPBOARD,
+                RiskLevel.MEDIUM,
+                AccessCategory.READ,
+                allowed_modes=(RuntimeMode.CHAT, RuntimeMode.BACKGROUND),
+                requires_confirmation=True,
+            ),
+        )
 
     def to_dict(self):
         return {
@@ -383,7 +476,20 @@ class ReadClipboardTool(BaseTool):
 class ListWindowsTool(BaseTool):
     def __init__(self):
         description = "列出 Windows 桌面当前可见窗口标题；可用 filter 按标题关键字过滤。"
-        super().__init__("list_windows", description)
+        super().__init__(
+            "list_windows",
+            description,
+            build_tool_metadata(
+                Toolset.WINDOWS,
+                RiskLevel.LOW,
+                AccessCategory.READ,
+                allowed_modes=(
+                    RuntimeMode.CHAT,
+                    RuntimeMode.OBSERVER,
+                    RuntimeMode.BACKGROUND,
+                ),
+            ),
+        )
 
     def to_dict(self):
         return {
@@ -442,7 +548,17 @@ class ScreenshotWindowTool(BaseTool):
             "截取指定 Windows 可见窗口并保存为 PNG。必须提供 window_title；"
             "按标题包含关系匹配第一个可见窗口。v0.0.1 不支持全屏截图。"
         )
-        super().__init__("screenshot_window", description)
+        super().__init__(
+            "screenshot_window",
+            description,
+            build_tool_metadata(
+                Toolset.WINDOWS,
+                RiskLevel.MEDIUM,
+                AccessCategory.READ,
+                allowed_modes=(RuntimeMode.CHAT, RuntimeMode.OBSERVER),
+                requires_confirmation=True,
+            ),
+        )
 
     def to_dict(self):
         return {
@@ -546,7 +662,18 @@ class ObserveWindowTool(BaseTool):
             "必须提供 window_title；按标题包含关系匹配第一个可见窗口。"
             "适合回答某个窗口当前正在显示什么、状态是否异常、游戏/应用画面发生了什么。"
         )
-        super().__init__("observe_window", description)
+        super().__init__(
+            "observe_window",
+            description,
+            build_tool_metadata(
+                Toolset.OBSERVER,
+                RiskLevel.MEDIUM,
+                AccessCategory.READ,
+                AccessCategory.EXTERNAL,
+                allowed_modes=(RuntimeMode.CHAT, RuntimeMode.OBSERVER),
+                requires_confirmation=True,
+            ),
+        )
 
     def to_dict(self):
         return {

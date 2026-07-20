@@ -93,6 +93,14 @@ export class AgentClient {
     return this.send({ type: "text", content, role: "user" });
   }
 
+  sendToolConfirmation(confirmationId: string, approved: boolean): boolean {
+    return this.send({
+      type: "tool_confirmation",
+      confirmation_id: confirmationId,
+      approved,
+    });
+  }
+
   sendImage(content: string, extra: Record<string, unknown> = {}): boolean {
     return this.send({ type: "image", content, ...extra });
   }
@@ -145,6 +153,48 @@ export class AgentClient {
         break;
       case "trace_event":
         this.emit({ type: "trace_event", event: data });
+        break;
+      case "tool_confirmation_required":
+        if (
+          typeof data.confirmation_id !== "string" ||
+          !data.confirmation_id ||
+          typeof data.tool !== "string" ||
+          !data.tool ||
+          typeof data.expires_at !== "string"
+        ) {
+          this.emit({
+            type: "diagnostic",
+            message: "忽略了格式不完整的工具确认请求",
+          });
+          break;
+        }
+        this.emit({
+          type: "tool_confirmation_required",
+          request: {
+            confirmationId: data.confirmation_id,
+            tool: data.tool,
+            action: String(data.action || "execute"),
+            riskLevel: ["low", "medium", "high"].includes(data.risk_level)
+              ? data.risk_level
+              : "medium",
+            access: Array.isArray(data.access)
+              ? data.access.map((item: unknown) => String(item)).slice(0, 8)
+              : [],
+            target:
+              typeof data.target === "string"
+                ? data.target.slice(0, 160)
+                : undefined,
+            message: String(data.message || "Echo 请求执行受保护工具"),
+            expiresAt: data.expires_at,
+          },
+        });
+        break;
+      case "tool_confirmation_error":
+        this.emit({
+          type: "tool_confirmation_error",
+          errorType: String(data.error_type || "confirmation_error"),
+          message: String(data.message || "工具确认处理失败"),
+        });
         break;
       case "chunk":
         this.handleChunk(String(data.content || ""));

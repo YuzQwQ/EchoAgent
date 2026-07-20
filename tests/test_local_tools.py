@@ -303,6 +303,25 @@ class LocalTextToolTests(unittest.TestCase):
         with open(os.path.join(self.temp_dir, "loop.txt"), "r", encoding="utf-8") as f:
             self.assertEqual("x\nx", f.read())
 
+    def test_tool_loop_default_limit_is_five_rounds(self):
+        fake_llm = self.SequenceLLM([
+            self._tool_response(
+                "append_text_file",
+                {"path": "default-loop.txt", "content": "x"},
+                call_id=f"call_{index}",
+            )
+            for index in range(6)
+        ])
+        agent = self._make_agent(fake_llm)
+
+        result = agent._run_tool_loop([])
+
+        self.assertEqual(5, result["tool_calls"])
+        self.assertEqual(5, len(result["executed_tools"]))
+        self.assertIn("工具调用次数过多", result["text_response"])
+        with open(os.path.join(self.temp_dir, "default-loop.txt"), "r", encoding="utf-8") as f:
+            self.assertEqual("x\nx\nx\nx\nx", f.read())
+
     def test_tool_messages_are_ordered_for_final_reply(self):
         fake_llm = self.SequenceLLM([
             self._tool_response("append_text_file", {"path": "order.txt", "content": "梨"}),

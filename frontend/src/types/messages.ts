@@ -28,6 +28,17 @@ export interface TraceEvent {
   [key: string]: unknown;
 }
 
+export interface ToolConfirmationRequest {
+  confirmationId: string;
+  tool: string;
+  action: string;
+  riskLevel: "low" | "medium" | "high";
+  access: string[];
+  target?: string;
+  message: string;
+  expiresAt: string;
+}
+
 export type AgentEvent =
   | { type: "connected" }
   | { type: "disconnected" }
@@ -37,6 +48,12 @@ export type AgentEvent =
   | { type: "assistant_done" }
   | { type: "emotion"; emotion: string }
   | { type: "trace_event"; event: TraceEvent }
+  | { type: "tool_confirmation_required"; request: ToolConfirmationRequest }
+  | {
+      type: "tool_confirmation_error";
+      errorType: string;
+      message: string;
+    }
   | { type: "audio_stream"; sequenceId: number; content: string }
   | { type: "audio"; content: string }
   | { type: "error"; message: string }

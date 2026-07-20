@@ -962,7 +962,9 @@ select:focus-visible {
     backdrop-filter 180ms ease;
 }
 .dialog-enter-active .settings-dialog,
-.dialog-leave-active .settings-dialog {
+.dialog-leave-active .settings-dialog,
+.dialog-enter-active .confirmation-dialog,
+.dialog-leave-active .confirmation-dialog {
   transition:
     opacity 170ms ease,
     transform 190ms cubic-bezier(0.22, 0.8, 0.25, 1);
@@ -970,11 +972,15 @@ select:focus-visible {
 .dialog-enter-from,
 .dialog-leave-to,
 .dialog-enter-from .settings-dialog,
-.dialog-leave-to .settings-dialog {
+.dialog-leave-to .settings-dialog,
+.dialog-enter-from .confirmation-dialog,
+.dialog-leave-to .confirmation-dialog {
   opacity: 0;
 }
 .dialog-enter-from .settings-dialog,
-.dialog-leave-to .settings-dialog {
+.dialog-leave-to .settings-dialog,
+.dialog-enter-from .confirmation-dialog,
+.dialog-leave-to .confirmation-dialog {
   transform: translateY(10px) scale(0.98);
 }
 .settings-dialog {
@@ -1138,6 +1144,137 @@ select:focus-visible {
 .secondary-button {
   border: 1px solid var(--color-border-strong);
   background: var(--color-surface);
+}
+
+/* Protected tool confirmation */
+.confirmation-backdrop {
+  z-index: 140;
+  padding: 16px;
+  background: rgba(22, 25, 27, 0.52);
+  backdrop-filter: blur(8px);
+}
+.confirmation-dialog {
+  width: min(430px, 100%);
+  overflow: hidden;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-dialog);
+}
+.confirmation-dialog > header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 18px 20px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+.confirmation-icon {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 7px;
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+}
+.confirmation-dialog header p {
+  margin: 0 0 3px;
+  color: var(--color-warning);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.confirmation-dialog h2 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.3;
+}
+.confirmation-content {
+  display: grid;
+  gap: 13px;
+  padding: 18px 20px;
+}
+.confirmation-content > p {
+  margin: 0;
+  color: var(--color-text-muted);
+  line-height: 1.55;
+}
+.confirmation-tool-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.confirmation-tool-row code {
+  overflow-wrap: anywhere;
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+}
+.confirmation-tool-row span {
+  flex: 0 0 auto;
+  color: var(--color-warning);
+  font-size: 12px;
+  font-weight: 600;
+}
+.confirmation-target {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--color-warning);
+  background: var(--color-surface-soft);
+}
+.confirmation-target dt {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+.confirmation-target dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.confirmation-expiry {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+}
+.confirmation-expiry svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+.confirmation-content .confirmation-error {
+  padding: 9px 11px;
+  border: 1px solid rgba(181, 59, 59, 0.2);
+  border-radius: 5px;
+  background: var(--color-error-soft);
+  color: var(--color-error);
+  font-size: 12px;
+}
+.confirmation-dialog > footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--color-border);
+  background: var(--color-surface-soft);
+}
+.confirmation-dialog footer button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 104px;
+}
+.confirmation-dialog footer button:disabled {
+  cursor: wait;
+  opacity: 0.62;
 }
 
 @keyframes pulse {

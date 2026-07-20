@@ -3,11 +3,13 @@ import { onBeforeUnmount, onMounted } from "vue";
 import DailyView from "./components/daily/DailyView.vue";
 import WorkbenchView from "./components/workbench/WorkbenchView.vue";
 import SettingsDialog from "./components/settings/SettingsDialog.vue";
+import ToolConfirmationDialog from "./components/shared/ToolConfirmationDialog.vue";
 import { AgentClient } from "./services/agentClient";
 import { AudioPlayer } from "./services/audioPlayer";
 import { ScreenObserver } from "./services/screenObserver";
 import { VoiceRecorder } from "./services/voiceRecorder";
 import { desktop } from "./services/electronBridge";
+import { useConfirmationStore } from "./stores/confirmation";
 import { useRuntimeStore } from "./stores/runtime";
 import { useSessionStore } from "./stores/session";
 import { useSettingsStore } from "./stores/settings";
@@ -17,6 +19,7 @@ const runtime = useRuntimeStore();
 const session = useSessionStore();
 const settings = useSettingsStore();
 const trace = useTraceStore();
+const confirmation = useConfirmationStore();
 
 const client = new AgentClient({
   getServerAddress: () => settings.values.serverAddress,
@@ -39,6 +42,7 @@ const unsubscribeAgent = client.subscribe((event) => {
       break;
     case "disconnected":
       runtime.setConnected(false);
+      confirmation.clear();
       break;
     case "user_input":
       session.addUserInput(event.content);
@@ -51,9 +55,16 @@ const unsubscribeAgent = client.subscribe((event) => {
       break;
     case "assistant_done":
       session.finishAssistant();
+      if (confirmation.resolving) confirmation.clear();
       break;
     case "trace_event":
       trace.add(event.event);
+      break;
+    case "tool_confirmation_required":
+      confirmation.set(event.request);
+      break;
+    case "tool_confirmation_error":
+      confirmation.fail(event.message);
       break;
     case "error":
       session.failAssistant(event.message);
@@ -80,6 +91,14 @@ const unsubscribeAgent = client.subscribe((event) => {
       break;
   }
 });
+
+function resolveToolConfirmation(approved: boolean): void {
+  const request = confirmation.beginResolve();
+  if (!request) return;
+  if (!client.sendToolConfirmation(request.confirmationId, approved)) {
+    confirmation.fail("连接不可用，未发送确认决定");
+  }
+}
 
 const unsubscribeTraceReady = desktop.onTraceWindowReady(() => {
   desktop.updateTraceWindow({ events: trace.events });
@@ -113,5 +132,6 @@ onBeforeUnmount(() => {
       <WorkbenchView v-else key="workbench" />
     </Transition>
     <SettingsDialog />
+    <ToolConfirmationDialog @resolve="resolveToolConfirmation" />
   </main>
 </template>
