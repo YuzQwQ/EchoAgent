@@ -29,6 +29,9 @@ class SearchToolsTool(BaseTool):
                 "Discover canonical Echo tools by capability before using them. Call this when the user "
                 "requests a real-world fact or action and the required tool schema is not currently visible. "
                 "This returns candidates only; use a returned canonical tool in a later tool-call round. "
+                "Do not call search_tools again when a returned candidate already matches the requested capability. "
+                "Call the tool now instead of replying with a plan to inspect or act later; a follow-up that "
+                "continues a previous tool operation still requires fresh discovery in the new chat turn. "
                 "用于按能力查找工具、工具目录和工具发现。"
             ),
             build_tool_metadata(

@@ -19,6 +19,26 @@ const candidate: LearningCandidate = {
   review_note: "",
 };
 
+const visualCandidate: LearningCandidate = {
+  id: "lc_visual",
+  kind: "skill",
+  skill_type: "visual",
+  title: "识别未翻开的扫雷格子",
+  content: "1. 优先选择深色且有凸起边框的格子。",
+  reason: "用户纠正了重复点击。",
+  status: "pending",
+  created_at: "2026-09-16T08:00:00.000Z",
+  reviewed_at: null,
+  review_note: "",
+  metadata: {
+    target_scope: "极简扫雷",
+    task_cues: ["扫雷", "未翻开格子"],
+    rules: ["优先选择深色且有凸起边框的格子。"],
+    feedback_ids: ["vf_test"],
+    supersedes: null,
+  },
+};
+
 function response(body: unknown, status = 200): Response {
   return {
     ok: status >= 200 && status < 300,
@@ -31,6 +51,7 @@ function listBody() {
   return {
     ok: true,
     enabled: true,
+    visual_learning_enabled: true,
     workspace_root: "D:/Echo workspace",
     status: "pending",
     candidates: [candidate],
@@ -136,6 +157,29 @@ describe("governed learning frontend", () => {
     expect(root.querySelector("button.reject")?.getAttribute("title")).toBe(
       "拒绝候选",
     );
+    app.unmount();
+    root.remove();
+  });
+
+  it("renders visual Skill metadata without raw JSON and keeps general candidates compatible", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      response({ ...listBody(), candidates: [candidate, visualCandidate] }),
+    );
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const app = createApp(LearningReview);
+    app.use(createPinia());
+    app.mount(root);
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await nextTick();
+
+    expect(root.textContent).toContain("视觉技能");
+    expect(root.textContent).toContain("极简扫雷");
+    expect(root.textContent).toContain("任务线索");
+    expect(root.textContent).toContain("优先选择深色且有凸起边框的格子");
+    expect(root.textContent).toContain(candidate.content);
+    expect(root.textContent).not.toContain('"target_scope"');
     app.unmount();
     root.remove();
   });

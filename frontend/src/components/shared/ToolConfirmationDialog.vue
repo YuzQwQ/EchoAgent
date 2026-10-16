@@ -16,6 +16,35 @@ const accessLabel = computed(() => {
     .map((item) => labels[item] || item)
     .join(" · ");
 });
+const confidenceLabel = computed(() => {
+  const value = confirmation.pending?.confidence;
+  return typeof value === "number" ? `${Math.round(value * 100)}%` : "";
+});
+
+function formatAction(action: {
+  type: string;
+  x?: number;
+  y?: number;
+  button?: string;
+  clicks?: number;
+  scrollDelta?: number;
+  key?: string;
+  durationMs?: number;
+}): string {
+  const parts = [action.type];
+  if (typeof action.x === "number" && typeof action.y === "number") {
+    parts.push(`(${action.x.toFixed(3)}, ${action.y.toFixed(3)})`);
+  }
+  if (action.button) parts.push(action.button);
+  if (typeof action.clicks === "number") parts.push(`x${action.clicks}`);
+  if (typeof action.scrollDelta === "number") {
+    parts.push(`scroll ${action.scrollDelta}`);
+  }
+  if (action.key) parts.push(action.key);
+  if (typeof action.durationMs === "number")
+    parts.push(`${action.durationMs}ms`);
+  return parts.join(" · ");
+}
 
 function resolve(approved: boolean): void {
   if (!confirmation.resolving) emit("resolve", approved);
@@ -68,6 +97,24 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onKeydown));
               <dt>目标</dt>
               <dd>{{ confirmation.pending.target }}</dd>
             </dl>
+            <section
+              v-if="confirmation.pending.actionPreview.length"
+              class="confirmation-action-preview"
+              aria-label="本次冻结动作"
+            >
+              <div>
+                <strong>本次冻结动作</strong>
+                <span v-if="confidenceLabel">置信度 {{ confidenceLabel }}</span>
+              </div>
+              <code
+                v-for="(action, index) in confirmation.pending.actionPreview"
+                :key="`${action.type}-${index}`"
+                >{{ formatAction(action) }}</code
+              >
+              <p v-if="confirmation.pending.expectedChange">
+                预期变化：{{ confirmation.pending.expectedChange }}
+              </p>
+            </section>
             <p class="confirmation-expiry">
               <Clock3
                 :size="15"

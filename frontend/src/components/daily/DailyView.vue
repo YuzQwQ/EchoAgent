@@ -15,7 +15,7 @@ import {
 } from "lucide-vue-next";
 import AppIconButton from "../shared/AppIconButton.vue";
 import ComposerBox from "../shared/ComposerBox.vue";
-import ConnectionBadge from "../shared/ConnectionBadge.vue";
+import ControlStatusIndicator from "./ControlStatusIndicator.vue";
 import Live2DStage from "./Live2DStage.vue";
 import { desktop } from "../../services/electronBridge";
 import { useRuntimeStore } from "../../stores/runtime";
@@ -28,6 +28,7 @@ const historyOpen = ref(false);
 const moreOpen = ref(false);
 const recording = ref(false);
 const menuVisible = ref(true);
+const dragHintVisible = ref(false);
 const bubbleVisible = ref(false);
 const userBubbleVisible = ref(false);
 const userBubbleText = ref("");
@@ -50,6 +51,7 @@ let menuTimer: number | null = null;
 let bubbleTimer: number | null = null;
 let userBubbleTimer: number | null = null;
 let typeTimer: number | null = null;
+let unsubscribeDragPointer = () => {};
 let activeMessageId = "";
 let targetText = "";
 let responseComplete = false;
@@ -73,6 +75,7 @@ function revealMenu(): void {
 
 function handleDailyPointerMove(event: PointerEvent): void {
   const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  dragHintVisible.value = event.clientY <= 88;
   if (bounds.bottom - event.clientY <= 140) revealMenu();
 }
 
@@ -160,12 +163,21 @@ watch(menuPinned, (pinned) => {
   }
 });
 
-onMounted(scheduleMenuHide);
+onMounted(() => {
+  scheduleMenuHide();
+  unsubscribeDragPointer = desktop.onGlobalMouseMove((point) => {
+    const x = Number(point.x);
+    const y = Number(point.y);
+    dragHintVisible.value =
+      x >= 0 && x <= window.innerWidth && y >= 0 && y <= 88;
+  });
+});
 onBeforeUnmount(() => {
   clearTimer(menuTimer);
   clearTimer(bubbleTimer);
   clearTimer(userBubbleTimer);
   clearTimer(typeTimer);
+  unsubscribeDragPointer();
 });
 
 function openSettings(): void {
@@ -204,13 +216,13 @@ async function toggleObserver(): Promise<void> {
 
 <template>
   <section class="daily-view" @pointermove="handleDailyPointerMove">
-    <div class="daily-drag-region drag-region">
-      <div class="daily-brand">
-        <span class="brand-mark">E</span><span>Echo</span>
-      </div>
-      <ConnectionBadge />
-    </div>
+    <div
+      class="daily-drag-region drag-region"
+      :class="{ 'is-pointer-near': dragHintVisible }"
+      aria-hidden="true"
+    />
     <Live2DStage />
+    <ControlStatusIndicator />
 
     <div class="daily-menu-hotzone" @pointerenter="revealMenu" />
     <div class="daily-bottom" @pointerenter="revealMenu">

@@ -4,6 +4,9 @@ from core.learning.models import (
     CandidateStatus,
     LearningCandidate,
     LearningError,
+    SkillType,
+    VisualFeedback,
+    VisualFeedbackVerdict,
 )
 from core.learning.store import LearningStore
 
@@ -14,4 +17,7 @@ __all__ = [
     "LearningCandidate",
     "LearningError",
     "LearningStore",
+    "SkillType",
+    "VisualFeedback",
+    "VisualFeedbackVerdict",
 ]

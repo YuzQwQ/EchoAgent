@@ -160,7 +160,7 @@ class ToolRegistry:
         result_limit = clamp_limit(limit, 5, config.TOOL_DISCOVERY_MAX_RESULTS)
         matches = []
         for tool in self._tools.values():
-            if tool.name == "search_tools":
+            if tool.name == "search_tools" or getattr(tool, "exclude_from_search", False):
                 continue
             metadata = tool.metadata.to_dict()
             score = lexical_score(

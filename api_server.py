@@ -25,9 +25,23 @@ import secrets
 import speech_recognition as sr
 import io
 import time
+import threading
 from datetime import datetime, timezone
 
 app = FastAPI(title="Echo API Service")
+
+
+class _SerializedWebSocket:
+    def __init__(self, websocket: WebSocket):
+        self._websocket = websocket
+        self._send_lock = asyncio.Lock()
+
+    def __getattr__(self, name):
+        return getattr(self._websocket, name)
+
+    async def send_json(self, payload):
+        async with self._send_lock:
+            await self._websocket.send_json(payload)
 
 def _get_allowed_origins():
     raw = os.getenv("ECHO_CORS_ORIGINS") or os.getenv("CORS_ALLOW_ORIGINS")
@@ -197,6 +211,13 @@ agent = EchoAgent()
 tts_service = TTSService()
 task_manager = TaskManager()
 
+
+@app.on_event("shutdown")
+def shutdown_visual_control_runtime():
+    manager = getattr(agent, "visual_control_manager", None)
+    if manager is not None:
+        manager.shutdown()
+
 def _trace_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -212,6 +233,37 @@ def _runtime_trace_event(event: str, level: str = "info", message: str = "", tra
     for key, value in fields.items():
         payload[key] = agent._sanitize_trace_value(value, key=key)
     return payload
+
+
+def _control_snapshot_fields(snapshot: dict | None) -> dict:
+    if not isinstance(snapshot, dict):
+        return {}
+    lease = snapshot.get("lease") if isinstance(snapshot.get("lease"), dict) else {}
+    return {
+        "session_id": snapshot.get("session_id"),
+        "lease_id": lease.get("lease_id"),
+        "state": snapshot.get("state"),
+        "target": snapshot.get("target"),
+        "objective": snapshot.get("objective"),
+        "cycle_count": snapshot.get("cycle_count"),
+        "action_count": snapshot.get("action_count"),
+        "remaining_actions": lease.get("remaining_actions"),
+        "remaining_cycles": lease.get("remaining_cycles"),
+        "expires_in_seconds": lease.get("expires_in_seconds"),
+        "allowed_actions": lease.get("allowed_actions"),
+        "allowed_keys": lease.get("allowed_keys"),
+        "allowed_buttons": lease.get("allowed_buttons"),
+        "pause_reason": snapshot.get("pause_reason"),
+        "last_scene_summary": snapshot.get("last_scene_summary"),
+        "last_outcome": snapshot.get("last_outcome"),
+        "history": snapshot.get("history") or [],
+        "visual_skill_count": snapshot.get("visual_skill_count") or 0,
+        "visual_skill_ids": snapshot.get("visual_skill_ids") or [],
+        "visual_learning_enabled": bool(
+            config.GOVERNED_LEARNING_ENABLED
+            and config.VISUAL_SKILL_LEARNING_ENABLED
+        ),
+    }
 
 def _transcribe_audio(audio_bytes: bytes) -> str:
     provider = (config.STT_PROVIDER or "google").lower()
@@ -497,9 +549,12 @@ async def websocket_endpoint(websocket: WebSocket):
     if not await _require_websocket_access(websocket):
         return
     await websocket.accept()
+    websocket = _SerializedWebSocket(websocket)
     print("WebSocket connected")
     connection_id = secrets.token_urlsafe(18)
     change_detector = observer_core.ObserverChangeDetector()
+    connection_loop = asyncio.get_running_loop()
+    connection_thread_id = threading.get_ident()
     
     try:
         while True:
@@ -515,13 +570,94 @@ async def websocket_endpoint(websocket: WebSocket):
             pending_trace_events = []
 
             def queue_trace_event(event):
-                pending_trace_events.append(event)
+                if threading.get_ident() == connection_thread_id:
+                    pending_trace_events.append(event)
+                    return
+                send = websocket.send_json(event)
+                try:
+                    asyncio.run_coroutine_threadsafe(send, connection_loop)
+                except RuntimeError:
+                    send.close()
 
             async def flush_trace_events():
                 while pending_trace_events:
                     await websocket.send_json(pending_trace_events.pop(0))
 
-            if msg_type == "tool_confirmation":
+            control_commands = {
+                "visual_control_status": "status",
+                "visual_control_pause": "pause",
+                "visual_control_resume": "resume",
+                "visual_control_stop": "stop",
+                "visual_control_emergency_stop": "emergency_stop",
+            }
+            if msg_type in control_commands:
+                command = control_commands[msg_type]
+                manager = getattr(agent, "visual_control_manager", None)
+                if manager is None:
+                    await websocket.send_json({
+                        "type": "control_event",
+                        "event": "control_command_error",
+                        "level": "error",
+                        "timestamp": _trace_timestamp(),
+                        "message": "Continuous visual control is unavailable",
+                        "command": command,
+                        "error_type": "continuous_control_unavailable",
+                    })
+                    continue
+                try:
+                    if command == "status":
+                        snapshot = manager.status(connection_id)
+                    elif command == "pause":
+                        snapshot = manager.pause(connection_id)
+                    elif command == "resume":
+                        snapshot = manager.resume(connection_id)
+                    elif command == "stop":
+                        snapshot = manager.stop(connection_id)
+                    else:
+                        stopped = manager.stop_owner(connection_id, "emergency_stop")
+                        status_reader = getattr(manager, "status", None)
+                        snapshot = (
+                            status_reader(connection_id)
+                            if stopped and callable(status_reader)
+                            else None
+                        )
+                        await websocket.send_json({
+                            "type": "control_event",
+                            "event": "control_emergency_stop",
+                            "level": "warning",
+                            "timestamp": _trace_timestamp(),
+                            "message": (
+                                "Visual control lease revoked and stop requested"
+                                if stopped
+                                else "No visual control session was owned by this connection"
+                            ),
+                            "command": command,
+                            "stopped": stopped,
+                            **_control_snapshot_fields(snapshot),
+                        })
+                        continue
+                    await websocket.send_json({
+                        "type": "control_event",
+                        "event": "control_command_result",
+                        "level": "info",
+                        "timestamp": _trace_timestamp(),
+                        "message": f"Visual control command {command} completed",
+                        "command": command,
+                        **_control_snapshot_fields(snapshot),
+                    })
+                except Exception as exc:
+                    await websocket.send_json({
+                        "type": "control_event",
+                        "event": "control_command_error",
+                        "level": "error",
+                        "timestamp": _trace_timestamp(),
+                        "message": str(exc)[:500],
+                        "command": command,
+                        "error_type": getattr(exc, "error_type", "control_command_failed"),
+                    })
+                continue
+
+            if msg_type in {"tool_confirmation", "control_lease_confirmation"}:
                 confirmation_id = message_data.get("confirmation_id")
                 approved = message_data.get("approved")
                 if (
@@ -887,6 +1023,12 @@ async def websocket_endpoint(websocket: WebSocket):
         cancelled = agent.cancel_pending_confirmations(connection_id)
         if cancelled:
             print(f"WebSocket disconnected; cancelled {cancelled} pending confirmations")
+        clear_discovered_tools = getattr(agent, "clear_discovered_tools", None)
+        if callable(clear_discovered_tools):
+            clear_discovered_tools(connection_id)
+        visual_control_manager = getattr(agent, "visual_control_manager", None)
+        if visual_control_manager is not None:
+            visual_control_manager.stop_owner(connection_id, "owner_disconnected")
 
 # TTS 消费者 Worker
 async def tts_worker(websocket: WebSocket, queue: asyncio.Queue, service: TTSService):
@@ -1016,6 +1158,7 @@ def list_learning_candidates(
     return {
         "ok": True,
         "enabled": bool(config.GOVERNED_LEARNING_ENABLED),
+        "visual_learning_enabled": bool(config.VISUAL_SKILL_LEARNING_ENABLED),
         "workspace_root": config.WORKSPACE_ROOT,
         "status": status,
         "candidates": [candidate.to_dict() for candidate in candidates],
@@ -1043,6 +1186,7 @@ def review_learning_candidate(
         message=f"Learning candidate review status: {candidate.status}",
         candidate_id=candidate.id,
         kind=candidate.kind,
+        skill_type=candidate.skill_type,
         status=candidate.status,
         changed=changed,
     )

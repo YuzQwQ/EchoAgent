@@ -51,6 +51,54 @@ class LearningApiTests(unittest.TestCase):
         body = response.json()
         self.assertEqual([pending.id], [item["id"] for item in body["candidates"]])
         self.assertEqual("pending", body["status"])
+        self.assertIn("visual_learning_enabled", body)
+
+    def test_listing_returns_bounded_visual_skill_metadata_compatibly(self):
+        feedback = self.store.create_visual_feedback(
+            session_id="session-1",
+            cycle=1,
+            target_scope="极简扫雷",
+            verdict="incorrect",
+            label="重复点击",
+            correction="优先选择深色凸起的未翻开格。",
+            scene_summary="棋盘可见",
+            actions=[
+                {
+                    "type": "click",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "button": "left",
+                    "clicks": 1,
+                }
+            ],
+            expected_change="格子打开",
+            outcome="没有变化",
+            success=False,
+            error_type="effect_not_observed",
+        )
+        visual, _ = self.store.create_visual_skill_candidate(
+            title="扫雷格子识别",
+            target_scope="极简扫雷",
+            task_cues=["扫雷", "未翻开格子"],
+            rules=["优先选择深色凸起的格子。"],
+            feedback_ids=[feedback.id],
+            reason="用户纠正了格子状态判断。",
+        )
+        general = self._create(" general")
+
+        response = self.client.get(
+            "/learning-candidates?status=pending",
+            headers={"X-Access-Token": "read-token"},
+        )
+
+        self.assertEqual(200, response.status_code)
+        by_id = {item["id"]: item for item in response.json()["candidates"]}
+        self.assertEqual("visual", by_id[visual.id]["skill_type"])
+        self.assertEqual("极简扫雷", by_id[visual.id]["metadata"]["target_scope"])
+        self.assertEqual([feedback.id], by_id[visual.id]["metadata"]["feedback_ids"])
+        self.assertNotIn("correction", str(by_id[visual.id]))
+        self.assertEqual("general", by_id[general.id]["skill_type"])
+        self.assertEqual({}, by_id[general.id]["metadata"])
 
     def test_review_requires_admin_not_read_token(self):
         candidate = self._create()

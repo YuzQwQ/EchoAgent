@@ -16,6 +16,9 @@ from core.learning.models import (
     CandidateStatus,
     LearningCandidate,
     LearningError,
+    SkillType,
+    VisualFeedback,
+    VisualFeedbackVerdict,
 )
 from core.retrieval import bounded_snippet, clamp_limit, lexical_score, normalize_query
 
@@ -37,7 +40,7 @@ def _utc_now() -> str:
 
 
 class LearningStore:
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, file_path: str | None = None):
         self.file_path = os.path.abspath(file_path or config.LEARNING_STORE_FILE)
@@ -45,7 +48,7 @@ class LearningStore:
         self._ensure_store()
 
     def _default_data(self) -> Dict[str, Any]:
-        return {"version": self.SCHEMA_VERSION, "candidates": []}
+        return {"version": self.SCHEMA_VERSION, "candidates": [], "visual_feedback": []}
 
     def _ensure_store(self):
         with self._lock:
@@ -62,15 +65,105 @@ class LearningStore:
         except (OSError, json.JSONDecodeError) as error:
             raise LearningError(f"Learning store is unreadable: {error}", "store_unreadable") from error
 
-        if not isinstance(value, dict) or not isinstance(value.get("candidates", []), list):
+        if (
+            not isinstance(value, dict)
+            or not isinstance(value.get("candidates", []), list)
+            or not isinstance(value.get("visual_feedback", []), list)
+        ):
             raise LearningError("Learning store has an invalid structure", "store_invalid")
         return {
             "version": self.SCHEMA_VERSION,
             "candidates": [
-                LearningCandidate.from_dict(item).to_dict()
+                self._candidate_from_dict(item).to_dict()
                 for item in value.get("candidates", [])
                 if isinstance(item, dict)
             ],
+            "visual_feedback": [
+                self._feedback_from_dict(item).to_dict()
+                for item in value.get("visual_feedback", [])
+                if isinstance(item, dict)
+            ],
+        }
+
+    def _candidate_from_dict(self, value: Dict[str, Any]) -> LearningCandidate:
+        candidate = LearningCandidate.from_dict(value)
+        if candidate.skill_type not in {item.value for item in SkillType}:
+            raise LearningError("Learning candidate has an invalid skill type", "store_invalid")
+        if candidate.skill_type == SkillType.VISUAL.value:
+            if candidate.kind != CandidateKind.SKILL.value:
+                raise LearningError("Visual learning candidate must be a skill", "store_invalid")
+            metadata = self._normalize_visual_metadata(candidate.metadata)
+            return replace(candidate, metadata=metadata)
+        return replace(candidate, skill_type=SkillType.GENERAL.value, metadata={})
+
+    def _feedback_from_dict(self, value: Dict[str, Any]) -> VisualFeedback:
+        try:
+            feedback = VisualFeedback.from_dict(value)
+            VisualFeedbackVerdict(feedback.verdict)
+        except (TypeError, ValueError) as error:
+            raise LearningError("Visual feedback has an invalid structure", "store_invalid") from error
+        if not feedback.id or not feedback.session_id or feedback.cycle <= 0:
+            raise LearningError("Visual feedback has an invalid identity", "store_invalid")
+        self._bounded_text(feedback.target_scope, "target_scope", 300)
+        self._bounded_text(
+            feedback.label, "label", config.VISUAL_FEEDBACK_MAX_LABEL_CHARS
+        )
+        self._bounded_text(
+            feedback.correction,
+            "correction",
+            config.VISUAL_FEEDBACK_MAX_CORRECTION_CHARS,
+        )
+        return feedback
+
+    def _bounded_list(self, value, field: str, maximum: int, item_maximum: int) -> List[str]:
+        if not isinstance(value, (list, tuple)) or not value:
+            raise LearningError(f"{field} must be a non-empty list", "missing_argument")
+        if len(value) > maximum:
+            raise LearningError(f"{field} exceeds its item limit", "content_too_long")
+        normalized = [self._bounded_text(item, field, item_maximum) for item in value]
+        if len(set(item.casefold() for item in normalized)) != len(normalized):
+            raise LearningError(f"{field} contains duplicates", "invalid_argument")
+        return normalized
+
+    def _normalize_visual_metadata(self, value: Any) -> Dict[str, Any]:
+        if not isinstance(value, dict):
+            raise LearningError("Visual skill metadata must be an object", "invalid_argument")
+        unknown = set(value) - {
+            "target_scope", "task_cues", "rules", "feedback_ids", "supersedes"
+        }
+        if unknown:
+            raise LearningError("Visual skill metadata contains unknown fields", "invalid_argument")
+        target_scope = self._bounded_text(value.get("target_scope"), "target_scope", 300)
+        if any(marker in target_scope for marker in ("*", "?", "[", "]", "(", ")", "\\")):
+            raise LearningError("target_scope must be a literal window title fragment", "invalid_scope")
+        task_cues = self._bounded_list(
+            value.get("task_cues"),
+            "task_cues",
+            config.VISUAL_SKILL_MAX_TASK_CUES,
+            config.VISUAL_SKILL_MAX_TASK_CUE_CHARS,
+        )
+        rules = self._bounded_list(
+            value.get("rules"),
+            "rules",
+            config.VISUAL_SKILL_MAX_RULES,
+            config.VISUAL_SKILL_MAX_RULE_CHARS,
+        )
+        feedback_ids = self._bounded_list(
+            value.get("feedback_ids"),
+            "feedback_ids",
+            config.VISUAL_SKILL_MAX_EVIDENCE,
+            80,
+        )
+        supersedes = str(value.get("supersedes") or "").strip() or None
+        if supersedes and len(supersedes) > 80:
+            raise LearningError("supersedes is too long", "content_too_long")
+        self._validate_sensitive((target_scope, *task_cues, *rules))
+        return {
+            "target_scope": target_scope,
+            "task_cues": task_cues,
+            "rules": rules,
+            "feedback_ids": feedback_ids,
+            "supersedes": supersedes,
         }
 
     def _write(self, value: Dict[str, Any]):
@@ -128,7 +221,7 @@ class LearningStore:
 
         with self._lock:
             data = self._load()
-            candidates = [LearningCandidate.from_dict(item) for item in data["candidates"]]
+            candidates = [self._candidate_from_dict(item) for item in data["candidates"]]
             for candidate in candidates:
                 if (
                     candidate.kind == candidate_kind.value
@@ -156,6 +249,180 @@ class LearningStore:
             self._write(data)
             return candidate, False
 
+    def create_visual_feedback(
+        self,
+        *,
+        session_id: str,
+        cycle: int,
+        target_scope: str,
+        verdict: str,
+        label: str,
+        correction: str,
+        scene_summary: str,
+        actions: List[Dict[str, Any]],
+        expected_change: str,
+        outcome: str,
+        success: bool,
+        error_type: str | None = None,
+    ) -> VisualFeedback:
+        try:
+            normalized_verdict = VisualFeedbackVerdict(str(verdict or "").strip().lower())
+        except ValueError as error:
+            raise LearningError(
+                "verdict must be correct, incorrect, or uncertain", "invalid_argument"
+            ) from error
+        normalized_session = self._bounded_text(session_id, "session_id", 256)
+        if isinstance(cycle, bool) or not isinstance(cycle, int) or cycle <= 0:
+            raise LearningError("cycle must be a positive integer", "invalid_argument")
+        normalized_target = self._bounded_text(target_scope, "target_scope", 300)
+        normalized_label = self._bounded_text(
+            label, "label", config.VISUAL_FEEDBACK_MAX_LABEL_CHARS
+        )
+        normalized_correction = self._bounded_text(
+            correction,
+            "correction",
+            config.VISUAL_FEEDBACK_MAX_CORRECTION_CHARS,
+        )
+        safe_actions = self._normalize_feedback_actions(actions)
+        self._validate_sensitive((normalized_label, normalized_correction))
+        feedback = VisualFeedback(
+            id=f"vf_{uuid.uuid4().hex[:16]}",
+            session_id=normalized_session,
+            cycle=cycle,
+            target_scope=normalized_target,
+            verdict=normalized_verdict.value,
+            label=normalized_label,
+            correction=normalized_correction,
+            scene_summary=str(scene_summary or "").strip()[:300],
+            actions=safe_actions,
+            expected_change=str(expected_change or "").strip()[:400],
+            outcome=str(outcome or "").strip()[:300],
+            success=bool(success),
+            error_type=str(error_type or "").strip()[:120] or None,
+            created_at=_utc_now(),
+        )
+        with self._lock:
+            data = self._load()
+            records = [
+                self._feedback_from_dict(item) for item in data["visual_feedback"]
+            ]
+            if len(records) >= config.VISUAL_FEEDBACK_MAX_RECORDS:
+                raise LearningError("Visual feedback store is full", "store_limit")
+            records.append(feedback)
+            data["visual_feedback"] = [item.to_dict() for item in records]
+            self._write(data)
+        return feedback
+
+    def _normalize_feedback_actions(self, actions: Any) -> List[Dict[str, Any]]:
+        if not isinstance(actions, (list, tuple)) or not actions:
+            raise LearningError("actions must contain the recorded cycle action", "invalid_argument")
+        if len(actions) > config.VISUAL_CONTROL_MAX_ACTIONS_PER_BURST:
+            raise LearningError("actions exceed the bounded burst limit", "invalid_argument")
+        allowed = {
+            "type", "x", "y", "button", "clicks", "scroll_delta", "key", "duration_ms"
+        }
+        normalized = []
+        for action in actions:
+            if not isinstance(action, dict) or not action.get("type"):
+                raise LearningError("actions contain an invalid entry", "invalid_argument")
+            item = {key: action[key] for key in allowed if key in action}
+            normalized.append(item)
+        return normalized
+
+    def list_visual_feedback(self) -> List[VisualFeedback]:
+        with self._lock:
+            return [
+                self._feedback_from_dict(item)
+                for item in self._load()["visual_feedback"]
+            ]
+
+    def get_visual_feedback(self, feedback_id: str) -> VisualFeedback:
+        normalized_id = str(feedback_id or "").strip()
+        for feedback in self.list_visual_feedback():
+            if feedback.id == normalized_id:
+                return feedback
+        raise LearningError("Visual feedback was not found", "feedback_not_found")
+
+    def create_visual_skill_candidate(
+        self,
+        *,
+        title: str,
+        target_scope: str,
+        task_cues,
+        rules,
+        feedback_ids,
+        reason: str,
+        supersedes: str | None = None,
+    ) -> Tuple[LearningCandidate, bool]:
+        metadata = self._normalize_visual_metadata(
+            {
+                "target_scope": target_scope,
+                "task_cues": task_cues,
+                "rules": rules,
+                "feedback_ids": feedback_ids,
+                "supersedes": supersedes,
+            }
+        )
+        feedback = [self.get_visual_feedback(item) for item in metadata["feedback_ids"]]
+        scope_key = metadata["target_scope"].casefold()
+        if any(scope_key not in item.target_scope.casefold() for item in feedback):
+            raise LearningError(
+                "Referenced feedback does not match the literal target scope",
+                "evidence_scope_mismatch",
+            )
+        if metadata["supersedes"]:
+            previous = self.get_candidate(metadata["supersedes"])
+            if (
+                previous.kind != CandidateKind.SKILL.value
+                or previous.skill_type != SkillType.VISUAL.value
+                or previous.metadata.get("target_scope", "").casefold() != scope_key
+            ):
+                raise LearningError(
+                    "supersedes must reference a visual Skill with the same target scope",
+                    "invalid_lineage",
+                )
+        normalized_title = self._bounded_text(
+            title, "title", config.LEARNING_MAX_TITLE_CHARS
+        )
+        normalized_reason = self._bounded_text(
+            reason, "reason", config.LEARNING_MAX_REASON_CHARS
+        )
+        content = "\n".join(
+            f"{index}. {rule}" for index, rule in enumerate(metadata["rules"], 1)
+        )
+        self._validate_sensitive((normalized_title, normalized_reason, content))
+        candidate = LearningCandidate(
+            id=f"lc_{uuid.uuid4().hex[:16]}",
+            kind=CandidateKind.SKILL.value,
+            title=normalized_title,
+            content=content,
+            reason=normalized_reason,
+            status=CandidateStatus.PENDING.value,
+            created_at=_utc_now(),
+            skill_type=SkillType.VISUAL.value,
+            metadata=metadata,
+        )
+        with self._lock:
+            data = self._load()
+            candidates = [self._candidate_from_dict(item) for item in data["candidates"]]
+            for existing in candidates:
+                if (
+                    existing.kind == candidate.kind
+                    and existing.skill_type == candidate.skill_type
+                    and existing.title == candidate.title
+                    and existing.content == candidate.content
+                    and existing.metadata == candidate.metadata
+                    and existing.status
+                    in {CandidateStatus.PENDING.value, CandidateStatus.APPROVED.value}
+                ):
+                    return existing, True
+            if len(candidates) >= config.LEARNING_MAX_CANDIDATES:
+                raise LearningError("Learning candidate store is full", "store_limit")
+            candidates.append(candidate)
+            data["candidates"] = [item.to_dict() for item in candidates]
+            self._write(data)
+        return candidate, False
+
     def list_candidates(self, status: str = "all") -> List[LearningCandidate]:
         normalized_status = str(status or "all").strip().lower()
         if normalized_status != "all":
@@ -165,7 +432,7 @@ class LearningStore:
                 raise LearningError("status must be pending, approved, rejected, or all", "invalid_argument") from error
         with self._lock:
             candidates = [
-                LearningCandidate.from_dict(item) for item in self._load()["candidates"]
+                self._candidate_from_dict(item) for item in self._load()["candidates"]
             ]
         if normalized_status != "all":
             candidates = [item for item in candidates if item.status == normalized_status]
@@ -175,7 +442,7 @@ class LearningStore:
         normalized_id = str(candidate_id or "").strip()
         with self._lock:
             for item in self._load()["candidates"]:
-                candidate = LearningCandidate.from_dict(item)
+                candidate = self._candidate_from_dict(item)
                 if candidate.id == normalized_id:
                     return candidate
         raise LearningError("Learning candidate was not found", "not_found")
@@ -200,7 +467,7 @@ class LearningStore:
 
         with self._lock:
             data = self._load()
-            candidates = [LearningCandidate.from_dict(item) for item in data["candidates"]]
+            candidates = [self._candidate_from_dict(item) for item in data["candidates"]]
             for index, candidate in enumerate(candidates):
                 if candidate.id != str(candidate_id or "").strip():
                     continue
@@ -239,6 +506,8 @@ class LearningStore:
         for candidate in self.list_candidates(CandidateStatus.APPROVED.value):
             if normalized_kind != "all" and candidate.kind != normalized_kind:
                 continue
+            if candidate.skill_type == SkillType.VISUAL.value:
+                continue
             score = lexical_score(
                 normalized_query,
                 (
@@ -265,6 +534,62 @@ class LearningStore:
         matches.sort(key=lambda item: (-item["score"], item["id"]))
         return matches[:result_limit]
 
+    def match_approved_visual_skills(
+        self,
+        target_title: str,
+        objective: str,
+        *,
+        limit: int | None = None,
+        max_chars: int | None = None,
+    ) -> List[Dict[str, Any]]:
+        target = self._bounded_text(target_title, "target_title", 300)
+        query = normalize_query(objective, config.LEARNING_SEARCH_MAX_QUERY_CHARS)
+        result_limit = clamp_limit(
+            limit,
+            config.VISUAL_SKILL_MAX_RESULTS,
+            config.VISUAL_SKILL_MAX_RESULTS,
+        )
+        remaining = max_chars or config.VISUAL_SKILL_MAX_CONTEXT_CHARS
+        matches = []
+        for candidate in self.list_candidates(CandidateStatus.APPROVED.value):
+            if (
+                candidate.kind != CandidateKind.SKILL.value
+                or candidate.skill_type != SkillType.VISUAL.value
+            ):
+                continue
+            metadata = self._normalize_visual_metadata(candidate.metadata)
+            if metadata["target_scope"].casefold() not in target.casefold():
+                continue
+            score = lexical_score(
+                query,
+                tuple((cue, 8) for cue in metadata["task_cues"])
+                + tuple((rule, 2) for rule in metadata["rules"]),
+            )
+            if score <= 0:
+                continue
+            item = {
+                "id": candidate.id,
+                "title": candidate.title,
+                "target_scope": metadata["target_scope"],
+                "task_cues": metadata["task_cues"],
+                "rules": metadata["rules"],
+                "evidence_count": len(metadata["feedback_ids"]),
+                "supersedes": metadata["supersedes"],
+                "score": score,
+            }
+            serialized_size = len(json.dumps(item, ensure_ascii=False))
+            matches.append((score, candidate.id, serialized_size, item))
+        matches.sort(key=lambda row: (-row[0], row[1]))
+        selected = []
+        for _, _, size, item in matches:
+            if len(selected) >= result_limit:
+                break
+            if size > remaining:
+                continue
+            selected.append(item)
+            remaining -= size
+        return selected
+
     def build_approved_context(self, *, include_skills: bool = True) -> ApprovedLearningContext:
         approved = [
             item
@@ -276,9 +601,12 @@ class LearningStore:
         ]
         skills = []
         if include_skills:
-            skills = [item for item in approved if item.kind == CandidateKind.SKILL.value][
-                : config.LEARNING_MAX_SKILL_CONTEXT_ITEMS
-            ]
+            skills = [
+                item
+                for item in approved
+                if item.kind == CandidateKind.SKILL.value
+                and item.skill_type != SkillType.VISUAL.value
+            ][: config.LEARNING_MAX_SKILL_CONTEXT_ITEMS]
 
         remaining = config.LEARNING_MAX_CONTEXT_CHARS
         memory_lines, memory_ids, remaining = self._bounded_context_lines(memories, remaining)

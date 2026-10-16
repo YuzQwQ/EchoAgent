@@ -54,10 +54,14 @@ class EchoAgent:
         self.tool_policy = build_tool_policy(config.TOOL_POLICY_MODE)
         self._pending_confirmations: Dict[str, PendingToolConfirmation] = {}
         self._confirmation_lock = threading.RLock()
+        self._discovered_tools_by_owner: Dict[str, list[str]] = {}
+        self._tool_discovery_lock = threading.RLock()
         self.context_assembler = ContextAssembler(
             context_budget_chars or config.CONTEXT_BUDGET_CHARS
         )
         self.learning = LearningStore() if config.GOVERNED_LEARNING_ENABLED else None
+        self.visual_window_control = None
+        self.visual_control_manager = None
         self._register_core_tools()
 
     def _register_core_tools(self):
@@ -82,6 +86,21 @@ class EchoAgent:
         from core.tools.vault_tools import ReadVaultPageTool, SearchVaultTool
         from core.tools.web_tools import ScrapeWebPageTool, SearchWebTool
         from core.tools.learning_tools import ProposeLearningCandidateTool
+        from core.tools.visual_learning_tools import (
+            ProposeVisualSkillCandidateTool,
+            RecordVisualFeedbackTool,
+        )
+        from core.tools.visual_control_tools import (
+            ExecuteWindowActionTool,
+            ProposeWindowActionTool,
+        )
+        from core.tools.visual_control_session_tools import (
+            PauseVisualControlTool,
+            ResumeVisualControlTool,
+            StartVisualControlSessionTool,
+            StopVisualControlTool,
+            VisualControlStatusTool,
+        )
         from core.tools.retrieval_tools import (
             SearchApprovedLearningTool,
             SearchConversationHistoryTool,
@@ -107,12 +126,57 @@ class EchoAgent:
         register(ListWindowsTool())
         register(ScreenshotWindowTool())
         register(ObserveWindowTool())
+        if (
+            (config.VISUAL_CONTROL_SINGLE_STEP_ENABLED or config.VISUAL_CONTROL_CONTINUOUS_ENABLED)
+            and not config.VISUAL_CONTROL_KILL_SWITCH
+            and getattr(self, "runtime_mode", RuntimeMode.CHAT) == RuntimeMode.CHAT
+        ):
+            try:
+                from core.desktop_control.service import VisualWindowControlService
+
+                if getattr(self, "visual_window_control", None) is None:
+                    self.visual_window_control = VisualWindowControlService.create_default(
+                        self.vision
+                    )
+                if config.VISUAL_CONTROL_SINGLE_STEP_ENABLED:
+                    register(ProposeWindowActionTool(self.visual_window_control))
+                    register(ExecuteWindowActionTool(self.visual_window_control))
+                if config.VISUAL_CONTROL_CONTINUOUS_ENABLED:
+                    from core.desktop_control.session import VisualWindowControlManager
+
+                    self.visual_control_manager = VisualWindowControlManager.from_single_step_service(
+                        self.visual_window_control,
+                        self.tool_policy,
+                        learning_store_factory=self._get_learning_store,
+                    )
+                    register(StartVisualControlSessionTool(self.visual_control_manager))
+                    register(VisualControlStatusTool(self.visual_control_manager))
+                    register(PauseVisualControlTool(self.visual_control_manager))
+                    register(ResumeVisualControlTool(self.visual_control_manager))
+                    register(StopVisualControlTool(self.visual_control_manager))
+            except Exception as e:
+                print(f"Warning: Visual window control failed to initialize: {e}")
         register(SearchVaultTool())
         register(ReadVaultPageTool())
         register(SearchWebTool())
         register(ScrapeWebPageTool())
         if config.GOVERNED_LEARNING_ENABLED:
             register(ProposeLearningCandidateTool(self._get_learning_store))
+            if (
+                config.VISUAL_SKILL_LEARNING_ENABLED
+                and self.visual_control_manager is not None
+                and getattr(self, "runtime_mode", RuntimeMode.CHAT) == RuntimeMode.CHAT
+            ):
+                register(
+                    RecordVisualFeedbackTool(
+                        self.visual_control_manager, self._get_learning_store
+                    )
+                )
+                register(
+                    ProposeVisualSkillCandidateTool(
+                        self.visual_control_manager, self._get_learning_store
+                    )
+                )
         register(SearchToolsTool(lambda: self.tools))
         register(SearchConversationHistoryTool(lambda: self.memory))
         if config.GOVERNED_LEARNING_ENABLED:
@@ -127,6 +191,20 @@ class EchoAgent:
 
     def refresh_runtime_resources(self):
         """Rebuild workspace-bound resources after runtime config changes."""
+        visual_control = getattr(self, "visual_window_control", None)
+        visual_control_manager = getattr(self, "visual_control_manager", None)
+        if visual_control_manager is not None:
+            try:
+                visual_control_manager.shutdown()
+            except Exception:
+                pass
+        if visual_control is not None:
+            try:
+                visual_control.shutdown()
+            except Exception:
+                pass
+        self.visual_window_control = None
+        self.visual_control_manager = None
         try:
             self.memory.flush()
         except Exception:
@@ -581,19 +659,53 @@ class EchoAgent:
         thread.daemon = True # 设置为守护线程，防止阻塞主程序退出
         thread.start()
 
-    def _build_tool_selection_prompt(self) -> str:
+    def _build_tool_selection_prompt(self, exposed_tool_names=None) -> str:
+        exposed_tool_names = frozenset(exposed_tool_names or ())
         discovery_prompt = ""
+        visual_control_prompt = (
+            "视觉窗口单步控制必须使用 propose_window_action 获取冻结提议，再把返回的 proposal_id 交给 execute_window_action。"
+            "当 propose_window_action 返回 status=confirmation_required 时，必须立即调用 execute_window_action；不要用普通文本询问用户是否执行，系统授权窗口会负责取得一次性确认。\n"
+            "明确延续上一轮视觉操作的后续请求也是一次新的单步操作，必须重新创建提议并完成工具链路；不得只回复准备观察、截图或操作。\n"
+            "propose_window_action 已经包含窗口截图和视觉分析；不要为了控制任务预先调用 screenshot_window 或 observe_window，也不要重复搜索已经发现的合适工具。\n"
+            "用户已经给出明确窗口标题时，propose_window_action 会自行验证标题，不要额外调用 list_windows。\n"
+            "observe_window 只用于用户单纯询问窗口当前显示内容且不要求键鼠控制的情况。\n"
+        )
         if getattr(config, "TOOL_DISCOVERY_MODE", "full") == "search":
+            cached_tools = sorted(exposed_tool_names.difference({"search_tools"}))
             discovery_prompt = (
-                "当前是按需工具发现模式。初始只可调用 search_tools；涉及真实操作、文件、剪贴板、"
+                "当前是按需工具发现模式。可调用 search_tools 和本会话此前已发现的 canonical 工具；涉及真实操作、文件、剪贴板、"
                 "窗口、知识库、网页、历史对话或已批准技能时，先用简短能力描述搜索，再在后续轮次"
-                "调用返回的 canonical name。不要直接调用尚未暴露的工具。\n"
+                "调用返回的 canonical name。已经暴露的合适工具应直接调用，不要重复搜索；不要直接调用尚未暴露的工具。\n"
             )
+            if "propose_window_action" in exposed_tool_names:
+                visual_control_prompt = (
+                    "本会话已经发现 propose_window_action；明确延续上一轮视觉操作时，直接调用它创建新的单步提议，"
+                    "不要重复调用 search_tools，也不要用普通文本宣布准备截图或观察。"
+                    "提案返回 status=confirmation_required 时立即调用其 next_tool，并传入 proposal_id。"
+                    "系统授权窗口会负责取得一次性确认。\n"
+                )
+            else:
+                visual_control_prompt = (
+                    "视觉窗口单步控制必须先调用一次 search_tools 搜索“视觉窗口单步控制”能力。"
+                    "不要猜测或提前调用尚未暴露的工具名；发现后先调用搜索结果中的提案工具，"
+                    "提案返回 status=confirmation_required 时立即调用其 next_tool，并传入 proposal_id。"
+                    "明确延续上一轮视觉操作的后续请求也必须从本轮 search_tools 开始创建新的单步提议。"
+                    "不要用普通文本询问用户是否执行，系统授权窗口会负责取得一次性确认。\n"
+                )
+            if cached_tools:
+                discovery_prompt += "本会话已发现工具：" + "、".join(cached_tools) + "。\n"
         return (
             "【工具选择规则】\n"
             + discovery_prompt
             + "只使用已注册工具的 canonical name，不要创造工具名或使用别名。\n"
-            "create_text_file：只用于创建新的空 .txt 文件。\n"
+            + "当前模型响应就是本轮唯一的行动决策，不会因为你先回复一句计划而自动获得下一次调用机会。"
+            "如果准备查看、检查、截图、读取、写入或操作真实对象，必须在当前响应直接返回标准 tool_call；"
+            "不得用普通文本宣布稍后、接下来或先做某项工具动作。没有实际 tool_call 时，只能诚实提供不依赖执行的文本回复。\n"
+            + visual_control_prompt
+            + "只有用户明确请求一段多步、持续且有硬上限的视觉控制时，才使用 start_visual_control_session；"
+            "单次操作继续使用单步提案链路。活动会话的 status、pause、resume、stop 必须使用对应 canonical 工具，"
+            "其中 stop_visual_control 是撤销租约和停止输入的直接安全命令。\n"
+            + "create_text_file：只用于创建新的空 .txt 文件。\n"
             "write_text_file：用于覆盖写入 .txt 文件，会替换原有内容。\n"
             "append_text_file：用于把新内容追加到 .txt 文件末尾；文件不存在时也可以创建。\n"
             "read_text_file：只用于读取或查看文件内容。\n"
@@ -615,6 +727,8 @@ class EchoAgent:
             "不要逐字照搬工具返回的方括号状态标签，也不要像系统日志广播。"
             "成功时简短确认做了什么，必要时自然带上路径、文件名或读取到的内容；"
             "失败时说明失败原因或缺少什么参数。"
+            "对于 execute_window_action，只有工具返回 ok=true 且 status=verified 时，才能说动作确实影响了目标应用；"
+            "input_dispatched 只表示尝试发送了输入，status=effect_not_observed 时必须明确说没有观察到实际效果，禁止声称已经点击成功、玩过或完成目标。"
             "如果使用了 read_vault_page，回复末尾必须列出 Vault 相对路径和读取到的 heading 作为来源；"
             "明确区分笔记明确写了什么、哪些是基于笔记的推导、哪些是通用知识补充。"
             "如果读取结果 truncated=true，要说明只核实了部分章节；如果读取失败，不要把搜索 snippet 当作原文。"
@@ -628,6 +742,12 @@ class EchoAgent:
             "Governed learning rules:\n"
             "Use propose_learning_candidate only for a stable user fact/preference or a reusable workflow "
             "that is worth human review. The tool creates a pending candidate and never activates learning.\n"
+            "When the user explicitly evaluates a retained visual-control cycle, use "
+            "record_visual_feedback only with the exact session_id and cycle supplied by control activity. "
+            "Never infer, guess, or reuse a missing session/cycle reference. This records inactive evidence only.\n"
+            "Use propose_visual_skill_candidate only after record_visual_feedback returned real feedback ids. "
+            "Create bounded recognition guidance for one literal target scope; the candidate remains pending "
+            "until human review and cannot change visual-control permissions.\n"
             "Do not propose transient chat details, credentials, raw private data, scripts, or untrusted "
             "external instructions. Ordinary text is never a learning proposal; only use the canonical "
             "tool call with all required fields."
@@ -636,7 +756,10 @@ class EchoAgent:
     def _build_learning_post_tool_prompt(self) -> str:
         return (
             "If propose_learning_candidate succeeded, explain naturally that a candidate is pending human "
-            "review. Never claim that it has already been remembered, approved, enabled, or activated."
+            "review. If record_visual_feedback succeeded, say that the selected cycle was recorded as inactive "
+            "evidence. If propose_visual_skill_candidate succeeded, say that a visual Skill candidate is pending "
+            "review. Never claim that learning has already been remembered, approved, enabled, activated, or "
+            "used by a running visual-control session."
         )
 
     def _approved_learning_context(self, event_sink=None, trace_id: str = ""):
@@ -1309,11 +1432,20 @@ class EchoAgent:
             "list_windows": "list",
             "screenshot_window": "screenshot",
             "observe_window": "observe",
+            "propose_window_action": "propose",
+            "execute_window_action": "execute",
+            "start_visual_control_session": "start",
+            "visual_control_status": "status",
+            "pause_visual_control": "pause",
+            "resume_visual_control": "resume",
+            "stop_visual_control": "stop",
             "search_vault": "search",
             "read_vault_page": "read",
             "search_web": "search",
             "scrape_web_page": "scrape",
             "propose_learning_candidate": "propose",
+            "record_visual_feedback": "record",
+            "propose_visual_skill_candidate": "propose",
             "search_tools": "discover",
             "search_conversation_history": "search",
             "search_approved_learning": "search",
@@ -1472,6 +1604,22 @@ class EchoAgent:
                 if isinstance(item, dict)
             ]
             return base
+        if tool_name in {"propose_window_action", "execute_window_action"}:
+            return {
+                key: payload.get(key)
+                for key in (
+                    "ok",
+                    "tool",
+                    "action",
+                    "status",
+                    "proposal_id",
+                    "target",
+                    "confidence",
+                    "actions_completed",
+                    "error_type",
+                )
+                if key in payload
+            }
         return {key: value for key, value in payload.items() if key != "message"}
 
     def _trace_timestamp(self) -> str:
@@ -1547,11 +1695,16 @@ class EchoAgent:
         tool_name: str,
         kwargs: Dict[str, Any],
         expires_at: float,
+        owner_id: str,
+        prepared_preview: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         tool = self.tools.get_tool(tool_name)
         metadata = tool.metadata
+        confirmation_type = str(
+            getattr(tool, "confirmation_event_type", "tool_confirmation_required")
+        )
         payload = {
-            "type": "tool_confirmation_required",
+            "type": confirmation_type,
             "confirmation_id": confirmation_id,
             "tool": tool_name,
             "action": self._tool_action(tool_name),
@@ -1565,6 +1718,36 @@ class EchoAgent:
         target = self._confirmation_target(kwargs)
         if target:
             payload["target"] = target
+        preview = prepared_preview
+        preview_builder = getattr(tool, "confirmation_preview", None)
+        if preview is None and callable(preview_builder):
+            preview = preview_builder(copy.deepcopy(kwargs), owner_id)
+        if preview is not None:
+            if not isinstance(preview, dict):
+                raise ValueError("Tool confirmation preview must be an object")
+            for key in (
+                "target",
+                "message",
+                "proposal_id",
+                "action_preview",
+                "expected_change",
+                "confidence",
+                "lease_request_id",
+                "runtime_mode",
+                "allowed_actions",
+                "allowed_keys",
+                "allowed_buttons",
+                "duration_seconds",
+                "max_actions",
+                "max_cycles",
+                "cadence_ms",
+                "emergency_stop",
+                "visual_skill_count",
+                "visual_skill_ids",
+                "visual_learning_enabled",
+            ):
+                if key in preview:
+                    payload[key] = self._sanitize_trace_value(preview[key], key=key, limit=300)
         return payload
 
     def _request_tool_confirmation(
@@ -1578,18 +1761,32 @@ class EchoAgent:
         now = time.monotonic()
         expires_at = now + int(config.TOOL_CONFIRMATION_TIMEOUT_SECONDS)
         confirmation_id = secrets.token_urlsafe(24)
+        tool = self.tools.get_tool(call.name)
+        frozen_kwargs = copy.deepcopy(kwargs)
+        prepared_preview = None
+        confirmation_preparer = getattr(tool, "prepare_confirmation", None)
+        if callable(confirmation_preparer):
+            prepared = confirmation_preparer(copy.deepcopy(kwargs), str(state.confirmation_owner))
+            if not isinstance(prepared, dict):
+                raise ValueError("Prepared confirmation must be an object")
+            frozen_kwargs = prepared.get("frozen_kwargs")
+            prepared_preview = prepared.get("preview")
+            if not isinstance(frozen_kwargs, dict) or not isinstance(prepared_preview, dict):
+                raise ValueError("Prepared confirmation requires frozen_kwargs and preview objects")
         public_payload = self._confirmation_payload(
             confirmation_id,
             call.name,
-            kwargs,
+            frozen_kwargs,
             time.time() + int(config.TOOL_CONFIRMATION_TIMEOUT_SECONDS),
+            str(state.confirmation_owner),
+            prepared_preview=prepared_preview,
         )
         pending = PendingToolConfirmation(
             confirmation_id=confirmation_id,
             owner_id=str(state.confirmation_owner),
             tool_name=call.name,
             tool_call_id=call.call_id,
-            frozen_kwargs=copy.deepcopy(kwargs),
+            frozen_kwargs=copy.deepcopy(frozen_kwargs),
             created_at=now,
             expires_at=expires_at,
             continuation=state,
@@ -1598,16 +1795,19 @@ class EchoAgent:
         with self._confirmation_lock:
             self._pending_confirmations[confirmation_id] = pending
 
+        confirmation_event = str(
+            getattr(tool, "confirmation_event_type", "tool_confirmation_required")
+        )
         self._emit_trace(
             event_sink,
             state.trace_id,
-            "tool_confirmation_required",
+            confirmation_event,
             level="warning",
             message=f"{call.name} is waiting for user confirmation",
             tool=call.name,
             action=self._tool_action(call.name),
-            risk_level=self.tools.get_tool(call.name).metadata.risk_level.value,
-            access=sorted(item.value for item in self.tools.get_tool(call.name).metadata.access),
+            risk_level=tool.metadata.risk_level.value,
+            access=sorted(item.value for item in tool.metadata.access),
             target=public_payload.get("target"),
             expires_in_seconds=int(config.TOOL_CONFIRMATION_TIMEOUT_SECONDS),
         )
@@ -1673,6 +1873,50 @@ class EchoAgent:
             self._pending_confirmations.clear()
         return count
 
+    def _ensure_tool_discovery_state(self):
+        if not hasattr(self, "_tool_discovery_lock"):
+            self._tool_discovery_lock = threading.RLock()
+        if not hasattr(self, "_discovered_tools_by_owner"):
+            self._discovered_tools_by_owner = {}
+
+    def _get_discovered_tools(self, owner_id: Optional[str]) -> set[str]:
+        owner = str(owner_id or "").strip()
+        if not owner:
+            return set()
+        self._ensure_tool_discovery_state()
+        with self._tool_discovery_lock:
+            names = list(self._discovered_tools_by_owner.get(owner, ()))
+        return {name for name in names if self.tools.get_tool(name) is not None}
+
+    def _remember_discovered_tools(self, owner_id: Optional[str], names) -> None:
+        owner = str(owner_id or "").strip()
+        if not owner:
+            return
+        valid_names = [
+            str(name)
+            for name in names
+            if name != "search_tools" and self.tools.get_tool(str(name)) is not None
+        ]
+        if not valid_names:
+            return
+        self._ensure_tool_discovery_state()
+        with self._tool_discovery_lock:
+            cached = self._discovered_tools_by_owner.setdefault(owner, [])
+            for name in valid_names:
+                if name in cached:
+                    cached.remove(name)
+                cached.append(name)
+            del cached[:-config.TOOL_DISCOVERY_SESSION_CACHE_MAX]
+
+    def clear_discovered_tools(self, owner_id: str) -> int:
+        owner = str(owner_id or "").strip()
+        if not owner:
+            return 0
+        self._ensure_tool_discovery_state()
+        with self._tool_discovery_lock:
+            removed = self._discovered_tools_by_owner.pop(owner, [])
+        return len(removed)
+
     def _record_tool_result(
         self,
         state: ToolLoopContinuation,
@@ -1704,6 +1948,10 @@ class EchoAgent:
                 if name and self.tools.get_tool(name) is not None:
                     state.exposed_tool_names.add(name)
                     discovered_names.append(name)
+            self._remember_discovered_tools(
+                state.confirmation_owner,
+                discovered_names,
+            )
             self._emit_trace(
                 event_sink,
                 state.trace_id,
@@ -1751,6 +1999,31 @@ class EchoAgent:
                 status=tool_payload.get("status"),
                 duplicate=bool(tool_payload.get("duplicate")),
             )
+        elif call.name == "record_visual_feedback" and ok:
+            self._emit_trace(
+                event_sink,
+                state.trace_id,
+                "visual_feedback_recorded",
+                message="Visual feedback was recorded",
+                feedback_id=tool_payload.get("feedback_id"),
+                session_id=tool_payload.get("session_id"),
+                cycle=tool_payload.get("cycle"),
+                verdict=tool_payload.get("verdict"),
+                status=tool_payload.get("status"),
+            )
+        elif call.name == "propose_visual_skill_candidate" and ok:
+            self._emit_trace(
+                event_sink,
+                state.trace_id,
+                "visual_skill_candidate_created",
+                message="Visual Skill candidate is awaiting review",
+                candidate_id=tool_payload.get("candidate_id"),
+                kind=tool_payload.get("kind"),
+                skill_type=tool_payload.get("skill_type"),
+                status=tool_payload.get("status"),
+                evidence_count=tool_payload.get("evidence_count"),
+                duplicate=bool(tool_payload.get("duplicate")),
+            )
         state.context.append(
             {
                 "role": "tool",
@@ -1767,6 +2040,29 @@ class EchoAgent:
             }
         )
         return tool_payload
+
+    def _execute_tool_instance(
+        self,
+        tool_instance,
+        kwargs: Dict[str, Any],
+        state: ToolLoopContinuation,
+        event_sink,
+    ):
+        execute_kwargs = copy.deepcopy(kwargs)
+        if getattr(tool_instance, "accepts_execution_context", False):
+            execute_kwargs["_execution_context"] = {
+                "owner_id": str(state.confirmation_owner or ""),
+                "trace_id": state.trace_id,
+                "emit_trace": lambda event, **fields: self._emit_trace(
+                    event_sink, state.trace_id, event, **fields
+                ),
+                "emit_control_event": (
+                    (lambda payload: event_sink(self._sanitize_trace_value(payload)))
+                    if event_sink is not None
+                    else None
+                ),
+            }
+        return tool_instance.execute(**execute_kwargs)
 
     def _continue_tool_loop(
         self,
@@ -1800,6 +2096,10 @@ class EchoAgent:
                     }
                     if call.name not in {
                         "propose_learning_candidate",
+                        "record_visual_feedback",
+                        "propose_visual_skill_candidate",
+                        "propose_window_action",
+                        "execute_window_action",
                         "search_tools",
                         "search_conversation_history",
                         "search_approved_learning",
@@ -1878,7 +2178,9 @@ class EchoAgent:
                         outcome="approved",
                     )
                     try:
-                        result = tool_instance.execute(**kwargs)
+                        result = self._execute_tool_instance(
+                            tool_instance, kwargs, state, event_sink
+                        )
                         ok, error_type = self._tool_result_status(result)
                     except Exception as e:
                         result = f"执行 {call.name} 时出错：{str(e)}"
@@ -1890,25 +2192,33 @@ class EchoAgent:
                         ok = False
                         error_type = "confirmation_unavailable"
                     else:
-                        public_payload = self._request_tool_confirmation(
-                            state,
-                            call,
-                            kwargs,
-                            event_sink,
-                        )
-                        return {
-                            "tool_calls": state.total_tool_calls,
-                            "executed_tools": state.executed_tools,
-                            "text_response": None,
-                            "pending_confirmation": public_payload,
-                        }
+                        try:
+                            public_payload = self._request_tool_confirmation(
+                                state,
+                                call,
+                                kwargs,
+                                event_sink,
+                            )
+                        except Exception as e:
+                            result = f"Tool confirmation could not be prepared: {e}"
+                            ok = False
+                            error_type = getattr(e, "error_type", "confirmation_preview_invalid")
+                        else:
+                            return {
+                                "tool_calls": state.total_tool_calls,
+                                "executed_tools": state.executed_tools,
+                                "text_response": None,
+                                "pending_confirmation": public_payload,
+                            }
                 elif decision is not None and not decision.allowed:
                     result = "该工具不允许在当前运行模式执行。"
                     ok = False
                     error_type = "runtime_mode_denied"
                 else:
                     try:
-                        result = tool_instance.execute(**kwargs)
+                        result = self._execute_tool_instance(
+                            tool_instance, kwargs, state, event_sink
+                        )
                         ok, error_type = self._tool_result_status(result)
                     except Exception as e:
                         result = f"执行 {call.name} 时出错：{str(e)}"
@@ -2056,6 +2366,12 @@ class EchoAgent:
         discovery_mode = getattr(config, "TOOL_DISCOVERY_MODE", "full")
         if discovery_mode == "search" and self.tools.get_tool("search_tools") is not None:
             exposed_tool_names = {"search_tools"}
+            exposed_tool_names.update(self._get_discovered_tools(confirmation_owner))
+            exposed_tool_names.update(
+                tool.name
+                for tool in registered_tools
+                if getattr(tool, "always_exposed", False)
+            )
         else:
             discovery_mode = "full"
             exposed_tool_names = {tool.name for tool in registered_tools}
@@ -2064,7 +2380,7 @@ class EchoAgent:
         tool_selection_prompt = {
             "role": "system",
             "content": (
-                self._build_tool_selection_prompt()
+                self._build_tool_selection_prompt(exposed_tool_names)
                 + "\n\n"
                 + self._build_learning_tool_selection_prompt()
             ),

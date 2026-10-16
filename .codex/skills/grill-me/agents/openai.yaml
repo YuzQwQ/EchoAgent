@@ -1,0 +1,4 @@
+interface:
+  display_name: "Grill Me"
+  short_description: "Pressure-test an Echo plan before implementation"
+  default_prompt: "Challenge this plan through focused questions, expose assumptions and risks, then summarize decisions for OpenSpec."

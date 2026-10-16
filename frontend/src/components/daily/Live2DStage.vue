@@ -17,7 +17,7 @@ function resize(): void {
     container.value.clientHeight,
   );
   model.scale.set(1);
-  const scale = (app.screen.height * 1.55) / model.height;
+  const scale = (app.screen.height * 2.2) / model.height;
   model.scale.set(scale);
   model.x = (app.screen.width - model.width) / 2;
   model.y = app.screen.height * 0.04;

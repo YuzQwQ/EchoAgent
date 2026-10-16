@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('echoDesktop', {
     isElectron: true,
     setShellMode: (mode) => ipcRenderer.invoke('set-shell-mode', mode),
     selectWorkspaceDirectory: () => ipcRenderer.invoke('select-workspace-directory'),
+    prepareVisualExecution: () => ipcRenderer.invoke('prepare-visual-execution'),
+    restoreVisualExecution: () => ipcRenderer.invoke('restore-visual-execution'),
     openTraceWindow: () => ipcRenderer.invoke('open-trace-window'),
     updateTraceWindow: (payload) => ipcRenderer.send('trace-window-update', payload),
     closeApp: () => ipcRenderer.send('close-app'),

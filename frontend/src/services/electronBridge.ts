@@ -8,6 +8,8 @@ export interface EchoDesktopApi {
   isElectron: boolean;
   setShellMode(mode: ShellMode): Promise<boolean>;
   selectWorkspaceDirectory(): Promise<string | null>;
+  prepareVisualExecution(): Promise<boolean>;
+  restoreVisualExecution(): Promise<boolean>;
   openTraceWindow(): Promise<boolean>;
   updateTraceWindow(payload: TraceWindowPayload): void;
   closeApp(): void;
@@ -38,6 +40,12 @@ const browserFallback: EchoDesktopApi = {
   },
   async selectWorkspaceDirectory() {
     return null;
+  },
+  async prepareVisualExecution() {
+    return true;
+  },
+  async restoreVisualExecution() {
+    return true;
   },
   async openTraceWindow() {
     return false;

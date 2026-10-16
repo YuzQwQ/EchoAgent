@@ -36,6 +36,20 @@ function statusLabel(candidate: LearningCandidate): string {
   ];
 }
 
+function isVisual(candidate: LearningCandidate): boolean {
+  return candidate.kind === "skill" && candidate.skill_type === "visual";
+}
+
+function metadataList(
+  candidate: LearningCandidate,
+  key: "task_cues" | "rules" | "feedback_ids",
+): string[] {
+  const value = candidate.metadata?.[key];
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
 onMounted(() => learning.reload());
 </script>
 
@@ -73,6 +87,9 @@ onMounted(() => learning.reload());
     <p v-if="!learning.enabled" class="learning-notice">
       治理式学习当前已关闭。现有候选仍可审核，但不会进入 Echo 上下文。
     </p>
+    <p v-else-if="!learning.visualLearningEnabled" class="learning-notice">
+      视觉技能学习当前已关闭。候选仍可审核，但不会进入视觉控制会话。
+    </p>
     <p v-if="learning.error" class="learning-error" role="alert">
       {{ learning.error }}
     </p>
@@ -97,9 +114,17 @@ onMounted(() => learning.reload());
       >
         <header>
           <div class="learning-title">
-            <span class="learning-kind">{{
-              candidate.kind === "memory" ? "记忆" : "技能"
-            }}</span>
+            <span
+              class="learning-kind"
+              :class="{ visual: isVisual(candidate) }"
+              >{{
+                candidate.kind === "memory"
+                  ? "记忆"
+                  : isVisual(candidate)
+                    ? "视觉技能"
+                    : "技能"
+              }}</span
+            >
             <strong>{{ candidate.title }}</strong>
           </div>
           <span class="learning-status" :class="candidate.status">
@@ -124,7 +149,51 @@ onMounted(() => learning.reload());
             <dd>{{ candidate.review_note }}</dd>
           </div>
         </dl>
-        <pre class="learning-content">{{ candidate.content }}</pre>
+        <section v-if="isVisual(candidate)" class="visual-skill-details">
+          <dl>
+            <div>
+              <dt>目标范围</dt>
+              <dd>{{ candidate.metadata?.target_scope || "未指定" }}</dd>
+            </div>
+            <div>
+              <dt>证据</dt>
+              <dd>{{ metadataList(candidate, "feedback_ids").length }} 条</dd>
+            </div>
+            <div v-if="candidate.metadata?.supersedes">
+              <dt>替代版本</dt>
+              <dd>
+                <code>{{ candidate.metadata.supersedes }}</code>
+              </dd>
+            </div>
+          </dl>
+          <div class="visual-skill-block">
+            <strong>任务线索</strong>
+            <div class="visual-skill-cues">
+              <span
+                v-for="cue in metadataList(candidate, 'task_cues')"
+                :key="cue"
+                >{{ cue }}</span
+              >
+            </div>
+          </div>
+          <div class="visual-skill-block">
+            <strong>识别规则</strong>
+            <ol>
+              <li v-for="rule in metadataList(candidate, 'rules')" :key="rule">
+                {{ rule }}
+              </li>
+            </ol>
+          </div>
+          <details class="visual-skill-evidence">
+            <summary>查看证据引用</summary>
+            <code
+              v-for="feedbackId in metadataList(candidate, 'feedback_ids')"
+              :key="feedbackId"
+              >{{ feedbackId }}</code
+            >
+          </details>
+        </section>
+        <pre v-else class="learning-content">{{ candidate.content }}</pre>
         <footer v-if="candidate.status === 'pending'">
           <button
             class="approve"
@@ -297,6 +366,10 @@ onMounted(() => learning.reload());
   background: var(--color-info-soft);
   color: var(--color-info);
 }
+.learning-kind.visual {
+  background: var(--color-success-soft);
+  color: var(--color-success);
+}
 .learning-status.pending {
   background: var(--color-warning-soft);
   color: var(--color-warning);
@@ -340,6 +413,73 @@ onMounted(() => learning.reload());
   color: var(--color-text);
   font: 12px/1.65 var(--font-mono);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.visual-skill-details {
+  display: grid;
+  gap: 12px;
+  padding: 13px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-surface-soft);
+}
+.visual-skill-details dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+.visual-skill-details dl div {
+  min-width: 0;
+}
+.visual-skill-details dt,
+.visual-skill-block strong {
+  color: var(--color-text-faint);
+  font-size: 11px;
+  font-weight: 600;
+}
+.visual-skill-details dd {
+  margin: 4px 0 0;
+  color: var(--color-text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.visual-skill-block {
+  display: grid;
+  gap: 7px;
+}
+.visual-skill-block ol {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding-left: 20px;
+  color: var(--color-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.visual-skill-cues {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.visual-skill-cues span {
+  padding: 3px 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  font-size: 11px;
+}
+.visual-skill-evidence {
+  color: var(--color-text-muted);
+  font-size: 11px;
+}
+.visual-skill-evidence summary {
+  cursor: pointer;
+}
+.visual-skill-evidence code {
+  display: block;
+  margin-top: 5px;
   overflow-wrap: anywhere;
 }
 .learning-row footer {

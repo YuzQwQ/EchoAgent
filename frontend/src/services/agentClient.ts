@@ -1,4 +1,12 @@
-import type { AgentEvent } from "../types/messages";
+import type {
+  AgentEvent,
+  ControlActionSummary,
+  ControlEvent,
+  ControlEventName,
+  ControlHistoryEntry,
+  ControlLeaseRequest,
+  ControlSessionState,
+} from "../types/messages";
 import { normalizeServerAddress } from "./runtimeConfig";
 
 export interface AgentClientOptions {
@@ -8,6 +16,289 @@ export interface AgentClientOptions {
 }
 
 type Listener = (event: AgentEvent) => void;
+
+const CONTROL_STATES = new Set<ControlSessionState>([
+  "awaiting_confirmation",
+  "running",
+  "paused",
+  "stopping",
+  "stopped",
+  "completed",
+  "failed",
+]);
+const CONTROL_EVENTS = new Set<ControlEventName>([
+  "control_lease_granted",
+  "control_session_started",
+  "control_session_paused",
+  "control_session_resumed",
+  "control_session_stopping",
+  "control_session_terminal",
+  "control_session_limit",
+  "control_session_completed",
+  "control_session_failed",
+  "control_frame_observed",
+  "control_action_proposed",
+  "control_action_executed",
+  "control_action_verified",
+  "control_visual_skills_selected",
+  "control_command_result",
+  "control_command_error",
+  "control_emergency_stop",
+]);
+const SESSIONLESS_CONTROL_EVENTS = new Set<ControlEventName>([
+  "control_command_error",
+  "control_emergency_stop",
+]);
+
+function boundedString(value: unknown, limit: number): string | undefined {
+  return typeof value === "string" && value.trim()
+    ? value.trim().slice(0, limit)
+    : undefined;
+}
+
+function stringList(value: unknown, limit = 20): string[] | null {
+  if (!Array.isArray(value)) return null;
+  if (value.some((item) => typeof item !== "string")) return null;
+  return value.map((item) => item.slice(0, 60)).slice(0, limit);
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+function parseLeaseRequest(
+  data: Record<string, unknown>,
+): ControlLeaseRequest | null {
+  const confirmationId = boundedString(data.confirmation_id, 256);
+  const leaseRequestId = boundedString(data.lease_request_id, 256);
+  const target = boundedString(data.target, 300);
+  const expiresAt = boundedString(data.expires_at, 80);
+  const allowedActions = stringList(data.allowed_actions);
+  const allowedKeys = stringList(data.allowed_keys);
+  const allowedButtons = stringList(data.allowed_buttons);
+  const durationSeconds = finiteNumber(data.duration_seconds);
+  const maxActions = finiteNumber(data.max_actions);
+  const maxCycles = finiteNumber(data.max_cycles);
+  const cadenceMs = finiteNumber(data.cadence_ms);
+  const visualSkillCount = finiteNumber(data.visual_skill_count) ?? 0;
+  const visualSkillIds =
+    data.visual_skill_ids === undefined
+      ? []
+      : stringList(data.visual_skill_ids, 8);
+  if (
+    !confirmationId ||
+    !leaseRequestId ||
+    data.tool !== "start_visual_control_session" ||
+    data.runtime_mode !== "chat" ||
+    !target ||
+    !expiresAt ||
+    !allowedActions ||
+    !allowedKeys ||
+    !allowedButtons ||
+    durationSeconds === undefined ||
+    maxActions === undefined ||
+    maxCycles === undefined ||
+    cadenceMs === undefined ||
+    !Number.isInteger(durationSeconds) ||
+    !Number.isInteger(maxActions) ||
+    !Number.isInteger(maxCycles) ||
+    !Number.isInteger(cadenceMs) ||
+    durationSeconds <= 0 ||
+    maxActions <= 0 ||
+    maxCycles <= 0 ||
+    cadenceMs <= 0 ||
+    !Number.isInteger(visualSkillCount) ||
+    visualSkillCount < 0 ||
+    visualSkillIds === null
+  ) {
+    return null;
+  }
+  return {
+    confirmationId,
+    leaseRequestId,
+    tool: "start_visual_control_session",
+    target,
+    runtimeMode: "chat",
+    allowedActions,
+    allowedKeys,
+    allowedButtons,
+    durationSeconds,
+    maxActions,
+    maxCycles,
+    cadenceMs,
+    emergencyStop:
+      boundedString(data.emergency_stop, 300) ||
+      "紧急停止会立即撤销授权并释放输入。",
+    message: boundedString(data.message, 500) || "Echo 请求连续控制指定窗口。",
+    expiresAt,
+    visualSkillCount,
+    visualSkillIds,
+    visualLearningEnabled: data.visual_learning_enabled === true,
+  };
+}
+
+function parseActions(value: unknown): ControlActionSummary[] | null {
+  if (!Array.isArray(value)) return null;
+  const actions: ControlActionSummary[] = [];
+  for (const raw of value.slice(0, 5)) {
+    if (!raw || typeof raw !== "object") return null;
+    const item = raw as Record<string, unknown>;
+    const type = boundedString(item.type, 40);
+    if (!type) return null;
+    const action: ControlActionSummary = { type };
+    for (const key of [
+      "x",
+      "y",
+      "clicks",
+      "scroll_delta",
+      "duration_ms",
+    ] as const) {
+      if (item[key] !== undefined && finiteNumber(item[key]) === undefined)
+        return null;
+    }
+    action.x = finiteNumber(item.x);
+    action.y = finiteNumber(item.y);
+    action.clicks = finiteNumber(item.clicks);
+    action.scrollDelta = finiteNumber(item.scroll_delta);
+    action.durationMs = finiteNumber(item.duration_ms);
+    action.button = boundedString(item.button, 20);
+    action.key = boundedString(item.key, 40);
+    if (
+      (action.x === undefined) !== (action.y === undefined) ||
+      (action.x !== undefined &&
+        (action.x < 0 || action.x > 1 || action.y! < 0 || action.y! > 1))
+    )
+      return null;
+    actions.push(action);
+  }
+  return actions;
+}
+
+function parseHistory(value: unknown): ControlHistoryEntry[] | null {
+  if (!Array.isArray(value)) return null;
+  const history: ControlHistoryEntry[] = [];
+  for (const raw of value.slice(-20)) {
+    if (!raw || typeof raw !== "object") return null;
+    const item = raw as Record<string, unknown>;
+    const cycle = finiteNumber(item.cycle);
+    const actions = parseActions(item.action);
+    if (
+      cycle === undefined ||
+      !Number.isInteger(cycle) ||
+      cycle <= 0 ||
+      actions === null ||
+      typeof item.success !== "boolean"
+    )
+      return null;
+    history.push({
+      cycle,
+      sceneSummary: boundedString(item.scene_summary, 300) || "",
+      actions,
+      expectedChange: boundedString(item.expected_change, 400) || "",
+      outcome: boundedString(item.outcome, 300) || "",
+      success: item.success,
+      errorType: boundedString(item.error_type, 120),
+    });
+  }
+  return history;
+}
+
+function parseControlEvent(data: Record<string, unknown>): ControlEvent | null {
+  if (!CONTROL_EVENTS.has(data.event as ControlEventName)) return null;
+  const event = data.event as ControlEventName;
+  const state = data.state as ControlSessionState | undefined;
+  if (state !== undefined && !CONTROL_STATES.has(state)) return null;
+  const sessionId = boundedString(data.session_id, 256);
+  if (!SESSIONLESS_CONTROL_EVENTS.has(event) && (!sessionId || !state))
+    return null;
+  const message = boundedString(data.message, 500);
+  if (!message) return null;
+  for (const key of [
+    "cycle_count",
+    "action_count",
+    "remaining_actions",
+    "remaining_cycles",
+    "expires_in_seconds",
+    "confidence",
+  ] as const) {
+    if (data[key] !== undefined && finiteNumber(data[key]) === undefined)
+      return null;
+  }
+  if (data.success !== undefined && typeof data.success !== "boolean")
+    return null;
+  if (data.stopped !== undefined && typeof data.stopped !== "boolean")
+    return null;
+  const actions =
+    data.actions === undefined ? undefined : parseActions(data.actions);
+  if (data.actions !== undefined && actions === null) return null;
+  const history =
+    data.history === undefined ? undefined : parseHistory(data.history);
+  if (data.history !== undefined && history === null) return null;
+  const allowedActions =
+    data.allowed_actions === undefined
+      ? undefined
+      : stringList(data.allowed_actions);
+  const allowedKeys =
+    data.allowed_keys === undefined ? undefined : stringList(data.allowed_keys);
+  const allowedButtons =
+    data.allowed_buttons === undefined
+      ? undefined
+      : stringList(data.allowed_buttons);
+  const visualSkillIds =
+    data.visual_skill_ids === undefined
+      ? undefined
+      : stringList(data.visual_skill_ids, 8);
+  if (
+    allowedActions === null ||
+    allowedKeys === null ||
+    allowedButtons === null ||
+    visualSkillIds === null
+  )
+    return null;
+  return {
+    type: "control_event",
+    event,
+    level: ["debug", "info", "warning", "error"].includes(String(data.level))
+      ? (data.level as ControlEvent["level"])
+      : "info",
+    timestamp: boundedString(data.timestamp, 80),
+    message,
+    sessionId,
+    leaseId: boundedString(data.lease_id, 256),
+    state,
+    target: boundedString(data.target, 300),
+    objective: boundedString(data.objective, 500),
+    cycleCount: finiteNumber(data.cycle_count),
+    actionCount: finiteNumber(data.action_count),
+    remainingActions: finiteNumber(data.remaining_actions),
+    remainingCycles: finiteNumber(data.remaining_cycles),
+    expiresInSeconds: finiteNumber(data.expires_in_seconds),
+    allowedActions,
+    allowedKeys,
+    allowedButtons,
+    pauseReason: boundedString(data.pause_reason ?? data.reason, 180),
+    sceneSummary: boundedString(
+      data.scene_summary ?? data.last_scene_summary,
+      500,
+    ),
+    lastOutcome: boundedString(data.last_outcome, 500),
+    confidence: finiteNumber(data.confidence),
+    actions: actions || undefined,
+    success: typeof data.success === "boolean" ? data.success : undefined,
+    errorType: boundedString(data.error_type, 120),
+    command: boundedString(data.command, 40),
+    stopped: typeof data.stopped === "boolean" ? data.stopped : undefined,
+    history: history || undefined,
+    visualSkillCount: finiteNumber(data.visual_skill_count),
+    visualSkillIds: visualSkillIds || undefined,
+    visualLearningEnabled:
+      typeof data.visual_learning_enabled === "boolean"
+        ? data.visual_learning_enabled
+        : undefined,
+  };
+}
 
 export class AgentClient {
   private socket: WebSocket | null = null;
@@ -101,6 +392,23 @@ export class AgentClient {
     });
   }
 
+  sendControlLeaseConfirmation(
+    confirmationId: string,
+    approved: boolean,
+  ): boolean {
+    return this.send({
+      type: "control_lease_confirmation",
+      confirmation_id: confirmationId,
+      approved,
+    });
+  }
+
+  sendControlCommand(
+    command: "status" | "pause" | "resume" | "stop" | "emergency_stop",
+  ): boolean {
+    return this.send({ type: `visual_control_${command}` });
+  }
+
   sendImage(content: string, extra: Record<string, unknown> = {}): boolean {
     return this.send({ type: "image", content, ...extra });
   }
@@ -154,6 +462,30 @@ export class AgentClient {
       case "trace_event":
         this.emit({ type: "trace_event", event: data });
         break;
+      case "control_lease_confirmation_required": {
+        const request = parseLeaseRequest(data);
+        if (!request) {
+          this.emit({
+            type: "diagnostic",
+            message: "忽略了格式不完整的连续控制授权请求",
+          });
+          break;
+        }
+        this.emit({ type: "control_lease_confirmation_required", request });
+        break;
+      }
+      case "control_event": {
+        const event = parseControlEvent(data);
+        if (!event) {
+          this.emit({
+            type: "diagnostic",
+            message: "忽略了未知或格式不完整的控制事件",
+          });
+          break;
+        }
+        this.emit({ type: "control_event", event });
+        break;
+      }
       case "tool_confirmation_required":
         if (
           typeof data.confirmation_id !== "string" ||
@@ -183,6 +515,57 @@ export class AgentClient {
             target:
               typeof data.target === "string"
                 ? data.target.slice(0, 160)
+                : undefined,
+            proposalId:
+              typeof data.proposal_id === "string"
+                ? data.proposal_id.slice(0, 128)
+                : undefined,
+            actionPreview: Array.isArray(data.action_preview)
+              ? data.action_preview
+                  .filter(
+                    (item: unknown) =>
+                      item !== null &&
+                      typeof item === "object" &&
+                      typeof (item as Record<string, unknown>).type ===
+                        "string",
+                  )
+                  .slice(0, 5)
+                  .map((item: Record<string, unknown>) => ({
+                    type: String(item.type).slice(0, 40),
+                    x: typeof item.x === "number" ? item.x : undefined,
+                    y: typeof item.y === "number" ? item.y : undefined,
+                    button:
+                      typeof item.button === "string"
+                        ? item.button.slice(0, 20)
+                        : undefined,
+                    clicks:
+                      typeof item.clicks === "number" ? item.clicks : undefined,
+                    scrollDelta:
+                      typeof item.scroll_delta === "number"
+                        ? item.scroll_delta
+                        : undefined,
+                    key:
+                      typeof item.key === "string"
+                        ? item.key.slice(0, 40)
+                        : undefined,
+                    durationMs:
+                      typeof item.duration_ms === "number"
+                        ? item.duration_ms
+                        : undefined,
+                    textLength:
+                      typeof item.text_length === "number"
+                        ? item.text_length
+                        : undefined,
+                  }))
+              : [],
+            expectedChange:
+              typeof data.expected_change === "string"
+                ? data.expected_change.slice(0, 300)
+                : undefined,
+            confidence:
+              typeof data.confidence === "number" &&
+              Number.isFinite(data.confidence)
+                ? Math.max(0, Math.min(1, data.confidence))
                 : undefined,
             message: String(data.message || "Echo 请求执行受保护工具"),
             expiresAt: data.expires_at,

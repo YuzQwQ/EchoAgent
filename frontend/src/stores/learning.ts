@@ -17,6 +17,7 @@ export const useLearningStore = defineStore("learning", () => {
   const filter = ref<LearningStatusFilter>("pending");
   const workspaceRoot = ref("");
   const enabled = ref(true);
+  const visualLearningEnabled = ref(false);
   const loading = ref(false);
   const reviewingId = ref("");
   const error = ref("");
@@ -38,6 +39,7 @@ export const useLearningStore = defineStore("learning", () => {
       candidates.value = response.candidates;
       workspaceRoot.value = response.workspace_root;
       enabled.value = response.enabled;
+      visualLearningEnabled.value = response.visual_learning_enabled;
     } catch (cause) {
       error.value = cause instanceof Error ? cause.message : String(cause);
     } finally {
@@ -90,6 +92,7 @@ export const useLearningStore = defineStore("learning", () => {
     filter,
     workspaceRoot,
     enabled,
+    visualLearningEnabled,
     loading,
     reviewingId,
     error,

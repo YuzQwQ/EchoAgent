@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import {
   BrainCircuit,
   Clipboard,
+  Gamepad2,
   ListChecks,
   MessageSquareText,
   PanelRightOpen,
@@ -14,20 +15,24 @@ import {
 import ComposerBox from "../shared/ComposerBox.vue";
 import ConnectionBadge from "../shared/ConnectionBadge.vue";
 import ConversationView from "./ConversationView.vue";
+import ControlPanel from "./ControlPanel.vue";
 import LearningReview from "./LearningReview.vue";
 import TaskPanel from "./TaskPanel.vue";
 import ToolActivity from "./ToolActivity.vue";
 import TracePanel from "./TracePanel.vue";
+import { useControlStore } from "../../stores/control";
 import { useRuntimeStore } from "../../stores/runtime";
 import { useSessionStore } from "../../stores/session";
 import { useTaskStore } from "../../stores/tasks";
 import { useTraceStore } from "../../stores/trace";
 
-type View = "conversation" | "tools" | "learning" | "tasks" | "trace";
+type View =
+  "conversation" | "tools" | "control" | "learning" | "tasks" | "trace";
 const runtime = useRuntimeStore();
 const session = useSessionStore();
 const tasks = useTaskStore();
 const trace = useTraceStore();
+const control = useControlStore();
 const view = ref<View>("conversation");
 const activeTaskCount = computed(
   () =>
@@ -40,11 +45,25 @@ const title = computed(
     ({
       conversation: "当前会话",
       tools: "工具活动",
+      control: "窗口控制",
       learning: "学习审核",
       tasks: "后台任务",
       trace: "运行日志",
     })[view.value],
 );
+const controlStateLabel = computed(
+  () =>
+    ({
+      awaiting_confirmation: "等待授权",
+      running: "运行中",
+      paused: "已暂停",
+      stopping: "正在停止",
+      stopped: "已停止",
+      completed: "已完成",
+      failed: "失败",
+    })[control.session?.state || "stopped"],
+);
+
 async function copyTurn(): Promise<void> {
   const text = session.currentTurnText();
   if (text) await navigator.clipboard.writeText(text);
@@ -87,6 +106,14 @@ function openSettings(): void {
             <Wrench :size="18" /><span>工具活动</span>
           </button>
           <button
+            class="control-nav-button"
+            :class="{ active: view === 'control', live: control.active }"
+            @click="view = 'control'"
+          >
+            <Gamepad2 :size="18" /><span>窗口控制</span>
+            <i v-if="control.active" aria-label="控制会话活动中" />
+          </button>
+          <button
             :class="{ active: view === 'learning' }"
             @click="view = 'learning'"
           >
@@ -97,8 +124,8 @@ function openSettings(): void {
             <b v-if="activeTaskCount">{{ Math.min(activeTaskCount, 99) }}</b>
           </button>
           <button :class="{ active: view === 'trace' }" @click="view = 'trace'">
-            <Terminal :size="18" /><span>运行日志</span
-            ><b v-if="trace.events.length">{{
+            <Terminal :size="18" /><span>运行日志</span>
+            <b v-if="trace.events.length">{{
               Math.min(trace.events.length, 99)
             }}</b>
           </button>
@@ -113,25 +140,37 @@ function openSettings(): void {
       <main class="workbench-main">
         <header v-if="view !== 'trace'" class="view-toolbar">
           <div>
-            <strong>{{ title }}</strong
-            ><span v-if="view === 'conversation'"
+            <strong>{{ title }}</strong>
+            <span v-if="view === 'conversation'"
               >{{ session.messages.length }} 条消息</span
             >
             <span v-else-if="view === 'tasks'">
               {{ tasks.items.length }} 项，{{ activeTaskCount }} 项进行中
             </span>
+            <span v-else-if="view === 'control' && control.session">
+              {{ control.session.target }} · {{ controlStateLabel }}
+            </span>
           </div>
           <div v-if="view === 'conversation'" class="toolbar-actions">
-            <button title="复制本轮" @click="copyTurn">
+            <button
+              title="复制本轮"
+              aria-label="复制本轮对话"
+              @click="copyTurn"
+            >
               <Clipboard :size="16" />
             </button>
-            <button title="清空显示历史" @click="session.clear">
+            <button
+              title="清空显示历史"
+              aria-label="清空显示历史"
+              @click="session.clear"
+            >
               <Trash2 :size="16" />
             </button>
           </div>
         </header>
         <ConversationView v-if="view === 'conversation'" />
         <ToolActivity v-else-if="view === 'tools'" />
+        <ControlPanel v-else-if="view === 'control'" />
         <LearningReview v-else-if="view === 'learning'" />
         <TaskPanel v-else-if="view === 'tasks'" />
         <TracePanel v-else />

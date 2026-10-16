@@ -13,6 +13,7 @@ const request: ToolConfirmationRequest = {
   riskLevel: "medium",
   access: ["write"],
   target: "todo.txt",
+  actionPreview: [],
   message: "Echo 请求执行受保护工具 write_text_file",
   expiresAt: "2026-07-17T08:00:00.000Z",
 };
@@ -52,6 +53,19 @@ describe("tool confirmation frontend", () => {
         risk_level: "medium",
         access: ["write"],
         target: "x".repeat(300),
+        proposal_id: "proposal-1",
+        action_preview: [
+          {
+            type: "click",
+            x: 0.498,
+            y: 0.567,
+            button: "left",
+            clicks: 1,
+            unexpected: "must-not-propagate",
+          },
+        ],
+        expected_change: "A tile opens",
+        confidence: 0.85,
         content: "must-not-propagate",
         expires_at: request.expiresAt,
       }),
@@ -60,6 +74,21 @@ describe("tool confirmation frontend", () => {
     expect(events[0].type).toBe("tool_confirmation_required");
     if (events[0].type === "tool_confirmation_required") {
       expect(events[0].request.target).toHaveLength(160);
+      expect(events[0].request.proposalId).toBe("proposal-1");
+      expect(events[0].request.actionPreview).toEqual([
+        {
+          type: "click",
+          x: 0.498,
+          y: 0.567,
+          button: "left",
+          clicks: 1,
+          scrollDelta: undefined,
+          key: undefined,
+          durationMs: undefined,
+          textLength: undefined,
+        },
+      ]);
+      expect(events[0].request.confidence).toBe(0.85);
       expect(events[0].request).not.toHaveProperty("content");
     }
 
@@ -91,6 +120,38 @@ describe("tool confirmation frontend", () => {
     expect(document.body.textContent).not.toContain("must-not-propagate");
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     expect(resolve).toHaveBeenCalledWith(false);
+
+    app.unmount();
+    root.remove();
+  });
+
+  it("dialog renders the frozen visual action preview", async () => {
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    const store = useConfirmationStore();
+    store.set({
+      ...request,
+      tool: "execute_window_action",
+      target: "极简扫雷",
+      actionPreview: [
+        { type: "click", x: 0.498, y: 0.567, button: "left", clicks: 1 },
+      ],
+      expectedChange: "打开一个格子",
+      confidence: 0.85,
+    });
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const app = createApp(ToolConfirmationDialog);
+    app.use(pinia);
+    app.mount(root);
+    await nextTick();
+
+    expect(document.body.textContent).toContain("execute_window_action");
+    expect(document.body.textContent).toContain(
+      "click · (0.498, 0.567) · left · x1",
+    );
+    expect(document.body.textContent).toContain("置信度 85%");
+    expect(document.body.textContent).toContain("打开一个格子");
 
     app.unmount();
     root.remove();

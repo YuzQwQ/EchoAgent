@@ -40,8 +40,131 @@ class LearningStoreTests(unittest.TestCase):
 
         with open(self.store_path, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
-        self.assertEqual(1, payload["version"])
+        self.assertEqual(2, payload["version"])
+        self.assertEqual([], payload["visual_feedback"])
         self.assertFalse(os.path.exists(f"{self.store_path}.tmp"))
+
+    def test_schema_v1_candidate_loads_with_general_skill_defaults(self):
+        os.makedirs(os.path.dirname(self.store_path), exist_ok=True)
+        with open(self.store_path, "w", encoding="utf-8") as handle:
+            json.dump(
+                {
+                    "version": 1,
+                    "candidates": [
+                        {
+                            "id": "lc_legacy",
+                            "kind": "skill",
+                            "title": "Legacy",
+                            "content": "Keep the old workflow",
+                            "reason": "Migration fixture",
+                            "status": "approved",
+                            "created_at": "2026-01-01T00:00:00.000Z",
+                        }
+                    ],
+                },
+                handle,
+            )
+
+        legacy = LearningStore(self.store_path).get_candidate("lc_legacy")
+
+        self.assertEqual("general", legacy.skill_type)
+        self.assertEqual({}, legacy.metadata)
+
+    def _feedback(self, **overrides):
+        values = {
+            "session_id": "session-1",
+            "cycle": 1,
+            "target_scope": "极简扫雷",
+            "verdict": "incorrect",
+            "label": "opened_cell",
+            "correction": "浅色平坦的格子已经打开，不应再次点击。",
+            "scene_summary": "A board cell was visible",
+            "actions": [
+                {
+                    "type": "click",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "button": "left",
+                    "clicks": 1,
+                }
+            ],
+            "expected_change": "A new cell opens",
+            "outcome": "The selected cell did not change",
+            "success": False,
+            "error_type": "effect_not_observed",
+        }
+        values.update(overrides)
+        return self.store.create_visual_feedback(**values)
+
+    def _visual_candidate(self, feedback_ids, **overrides):
+        values = {
+            "title": "扫雷格子状态识别",
+            "target_scope": "极简扫雷",
+            "task_cues": ["扫雷", "未翻开格子"],
+            "rules": [
+                "浅色平坦且带数字的格子已经打开，不要重复点击。",
+                "优先选择深色且保留凸起边框的未打开格子。",
+            ],
+            "feedback_ids": feedback_ids,
+            "reason": "用户纠正了已打开格与未打开格的区别。",
+        }
+        values.update(overrides)
+        return self.store.create_visual_skill_candidate(**values)
+
+    def test_visual_feedback_and_candidate_are_bounded_and_pending(self):
+        feedback = self._feedback()
+        candidate, duplicate = self._visual_candidate([feedback.id])
+
+        self.assertFalse(duplicate)
+        self.assertEqual("visual", candidate.skill_type)
+        self.assertEqual("pending", candidate.status)
+        self.assertEqual([feedback.id], candidate.metadata["feedback_ids"])
+        self.assertEqual(feedback, self.store.get_visual_feedback(feedback.id))
+        self.assertEqual([], self.store.match_approved_visual_skills("极简扫雷", "继续扫雷"))
+
+    def test_visual_candidate_rejects_missing_or_mismatched_evidence(self):
+        with self.assertRaises(LearningError) as missing:
+            self._visual_candidate(["vf_missing"])
+        self.assertEqual("feedback_not_found", missing.exception.error_type)
+
+        feedback = self._feedback(target_scope="另一个游戏")
+        with self.assertRaises(LearningError) as mismatch:
+            self._visual_candidate([feedback.id])
+        self.assertEqual("evidence_scope_mismatch", mismatch.exception.error_type)
+
+    def test_approved_visual_skill_matches_scope_and_task_with_budget(self):
+        feedback = self._feedback()
+        candidate, _ = self._visual_candidate([feedback.id])
+        self.store.review_candidate(candidate.id, "approve")
+
+        matches = self.store.match_approved_visual_skills(
+            "极简扫雷 - 游戏", "继续扫雷，选择未翻开的格子"
+        )
+
+        self.assertEqual([candidate.id], [item["id"] for item in matches])
+        self.assertEqual(2, len(matches[0]["rules"]))
+        self.assertEqual(
+            [], self.store.match_approved_visual_skills("记事本", "继续扫雷")
+        )
+        self.assertEqual(
+            [], self.store.match_approved_visual_skills("极简扫雷", "编辑文档")
+        )
+        self.assertEqual(
+            [],
+            self.store.match_approved_visual_skills(
+                "极简扫雷", "继续扫雷", max_chars=20
+            ),
+        )
+
+    def test_visual_skill_is_excluded_from_general_skill_context_and_search(self):
+        feedback = self._feedback()
+        candidate, _ = self._visual_candidate([feedback.id])
+        self.store.review_candidate(candidate.id, "approve")
+
+        context = self.store.build_approved_context(include_skills=True)
+
+        self.assertNotIn(candidate.id, context.skill_ids)
+        self.assertEqual([], self.store.search_approved("扫雷", kind="skill"))
 
     def test_identical_pending_or_approved_candidate_is_deduplicated(self):
         first, _ = self._create()

@@ -7,9 +7,10 @@ let traceWindow = null;
 let dailyBoundsBeforeWorkbench = null;
 let mousePollInterval = null;
 let ipcHandlersInstalled = false;
+let visualExecutionHandoff = null;
 
 const SHELL_SIZES = {
-    daily: { width: 380, height: 600 },
+    daily: { width: 380, height: 570 },
     workbench: { width: 960, height: 720 },
 };
 
@@ -28,6 +29,48 @@ async function restoreExactBounds(window, target) {
             width: requested.width + target.width - actual.width,
             height: requested.height + target.height - actual.height,
         };
+    }
+}
+
+function restoreVisualExecutionHandoff() {
+    const handoff = visualExecutionHandoff;
+    visualExecutionHandoff = null;
+    if (!handoff) {
+        return false;
+    }
+    clearTimeout(handoff.timeout);
+    if (!mainWindow || mainWindow.isDestroyed()) {
+        return false;
+    }
+    mainWindow.showInactive();
+    if (handoff.alwaysOnTop) {
+        mainWindow.setAlwaysOnTop(true, 'screen-saver');
+    }
+    return true;
+}
+
+async function prepareVisualExecutionHandoff() {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+        return false;
+    }
+    if (visualExecutionHandoff) {
+        return true;
+    }
+    const handoff = {
+        alwaysOnTop: mainWindow.isAlwaysOnTop(),
+        timeout: null,
+    };
+    visualExecutionHandoff = handoff;
+    try {
+        mainWindow.setAlwaysOnTop(false);
+        mainWindow.hide();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        handoff.timeout = setTimeout(restoreVisualExecutionHandoff, 15000);
+        return true;
+    } catch (error) {
+        console.error('Failed to yield Echo focus for visual execution:', error);
+        restoreVisualExecutionHandoff();
+        return false;
     }
 }
 
@@ -100,6 +143,12 @@ function installIpcHandlers() {
             console.error('Failed to select workspace directory:', error);
             return null;
         }
+    });
+
+    ipcMain.handle('prepare-visual-execution', prepareVisualExecutionHandoff);
+    ipcMain.handle('restore-visual-execution', async () => {
+        restoreVisualExecutionHandoff();
+        return true;
     });
 
     ipcMain.handle('set-shell-mode', async (event, mode) => {
@@ -260,6 +309,10 @@ function createWindow({ mode = 'desktop', defaultServerAddress = '', showDevTool
     startGlobalMousePolling();
 
     mainWindow.on('closed', () => {
+        if (visualExecutionHandoff) {
+            clearTimeout(visualExecutionHandoff.timeout);
+            visualExecutionHandoff = null;
+        }
         mainWindow = null;
         stopGlobalMousePolling();
         if (motionWindow && !motionWindow.isDestroyed()) {

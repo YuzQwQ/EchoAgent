@@ -138,6 +138,42 @@ class ToolDiscoveryTests(unittest.TestCase):
         discovery = next(event for event in events if event["event"] == "tool_discovery")
         self.assertEqual(["demo_operation"], discovery["discovered_tools"])
 
+    def test_discovered_schemas_persist_only_for_the_same_connection(self):
+        agent, demo = self._agent(
+            [
+                _tool_response("search_tools", {"query": "demo operation"}, "search"),
+                _tool_response("demo_operation", {"value": "first"}, "execute"),
+                types.SimpleNamespace(content="first complete", tool_calls=[]),
+            ]
+        )
+
+        with mock.patch.object(config, "TOOL_DISCOVERY_MODE", "search"):
+            agent._run_tool_loop([], confirmation_owner="owner-a")
+
+            agent.llm = _SequenceLLM(
+                [types.SimpleNamespace(content="follow-up", tool_calls=[])]
+            )
+            agent._run_tool_loop([], confirmation_owner="owner-a")
+            self.assertEqual(
+                ["demo_operation", "search_tools"],
+                agent.llm.schemas[0],
+            )
+
+            agent.llm = _SequenceLLM(
+                [types.SimpleNamespace(content="separate connection", tool_calls=[])]
+            )
+            agent._run_tool_loop([], confirmation_owner="owner-b")
+            self.assertEqual(["search_tools"], agent.llm.schemas[0])
+
+            self.assertEqual(1, agent.clear_discovered_tools("owner-a"))
+            agent.llm = _SequenceLLM(
+                [types.SimpleNamespace(content="cache cleared", tool_calls=[])]
+            )
+            agent._run_tool_loop([], confirmation_owner="owner-a")
+            self.assertEqual(["search_tools"], agent.llm.schemas[0])
+
+        self.assertEqual(["first"], demo.calls)
+
     def test_hidden_tool_is_not_executed_and_full_mode_is_rollback(self):
         agent, demo = self._agent(
             [
