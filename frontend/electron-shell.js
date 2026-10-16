@@ -1,5 +1,16 @@
 const { app, BrowserWindow, screen, ipcMain, desktopCapturer, dialog } = require('electron');
 const path = require('path');
+const { developmentOrigin } = require('./dev-renderer');
+
+function loadRenderer(window, file, query = {}) {
+    const origin = developmentOrigin();
+    if (origin) {
+        const url = new URL(file, `${origin}/`);
+        Object.entries(query).forEach(([key, value]) => url.searchParams.set(key, value));
+        return window.loadURL(url.toString());
+    }
+    return window.loadFile(path.join(__dirname, 'renderer', file), { query });
+}
 
 let mainWindow = null;
 let motionWindow = null;
@@ -205,7 +216,7 @@ function installIpcHandlers() {
             },
         });
 
-        traceWindow.loadFile(path.join(__dirname, 'renderer', 'trace-window.html'));
+        loadRenderer(traceWindow, 'trace-window.html');
         traceWindow.webContents.on('did-finish-load', () => {
             if (mainWindow && !mainWindow.isDestroyed()) {
                 mainWindow.webContents.send('trace-window-ready');
@@ -295,11 +306,16 @@ function createWindow({ mode = 'desktop', defaultServerAddress = '', showDevTool
 
     mainWindow.setAlwaysOnTop(true, 'screen-saver');
     mainWindow.setMenu(null);
-    mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'), {
-        query: {
-            mode,
-            server: defaultServerAddress || '',
-        },
+    mainWindow.webContents.on('did-finish-load', () => {
+        if (process.send) process.send({ type: 'echo-renderer-ready' });
+    });
+    mainWindow.webContents.on('did-fail-load', (_event, code, description) => {
+        if (process.send) process.send({ type: 'echo-renderer-error', error: `加载失败 ${code}: ${description}` });
+    });
+    loadRenderer(mainWindow, 'index.html', {
+        mode,
+        server: defaultServerAddress || '',
+        forceServer: process.env.ECHO_FORCE_SERVER === '1' ? '1' : '',
     });
 
     if (showDevTools) {
@@ -328,6 +344,13 @@ function createWindow({ mode = 'desktop', defaultServerAddress = '', showDevTool
 function bootEchoShell({ mode = 'desktop', defaultServerAddress = '', showDevTools = false } = {}) {
     process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true';
     installIpcHandlers();
+    if (process.send) {
+        process.on('message', (message) => {
+            if (message?.type === 'echo-open-devtools' && mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.openDevTools({ mode: 'detach' });
+            }
+        });
+    }
 
     app.whenReady().then(() => {
         createWindow({ mode, defaultServerAddress, showDevTools });

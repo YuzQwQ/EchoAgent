@@ -1,8 +1,12 @@
 {
   "name": "echo-desktop",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "main": "main.js",
   "scripts": {
+    "launcher:control": "node ../scripts/start-launcher.cjs",
+    "test:launcher": "node --test tests/launcher-controller.test.cjs",
+    "test:launcher:electron": "node tests/launcher-electron.mjs",
+    "test:launcher:entry": "node tests/launcher-entry.mjs",
     "dev": "vite",
     "build:renderer": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",

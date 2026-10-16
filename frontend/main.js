@@ -1,4 +1,7 @@
 const { bootEchoShell } = require('./electron-shell');
+if (process.env.ECHO_DESKTOP_USER_DATA) {
+  require('electron').app.setPath('userData', process.env.ECHO_DESKTOP_USER_DATA);
+}
 
 bootEchoShell({
   mode: 'desktop',

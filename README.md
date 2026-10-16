@@ -74,6 +74,8 @@ cd EchoAgent
 
 ### 2. 安装后端依赖
 
+日常开发可使用新增的[开发启动器](docs/development-launcher.md)：安装依赖后双击根目录 `Start-Echo.cmd`，选择开发调试或本地运行，即可管理前后端、查看日志并打开开发者工具，无需重新打包。
+
 ```bash
 pip install -r requirements.txt
 ```

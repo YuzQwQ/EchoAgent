@@ -26,6 +26,7 @@ import speech_recognition as sr
 import io
 import time
 import threading
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 app = FastAPI(title="Echo API Service")
@@ -45,13 +46,18 @@ class _SerializedWebSocket:
 
 def _get_allowed_origins():
     raw = os.getenv("ECHO_CORS_ORIGINS") or os.getenv("CORS_ALLOW_ORIGINS")
-    if raw:
-        return [item.strip() for item in raw.split(",") if item.strip()]
-    return [
+    origins = [item.strip() for item in raw.split(",") if item.strip()] if raw else [
         "http://127.0.0.1:18000",
         "http://localhost:18000",
         "null"
     ]
+    development_url = os.getenv("ECHO_DEV_RENDERER_URL", "")
+    if development_url:
+        parsed = urlsplit(development_url)
+        if (parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+                and not parsed.username and not parsed.password):
+            origins.append(f"{parsed.scheme}://{parsed.netloc}")
+    return list(dict.fromkeys(origins))
 
 def _read_env_flag(name: str, default: bool) -> bool:
     raw = os.getenv(name)

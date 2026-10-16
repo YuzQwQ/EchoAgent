@@ -14,8 +14,11 @@ export function queryDefaults(): Partial<EchoSettings> {
 
 export function loadSettings(): EchoSettings {
   const defaults = queryDefaults();
+  const forceServer =
+    new URLSearchParams(window.location.search).get("forceServer") === "1";
   return {
     serverAddress:
+      (forceServer ? defaults.serverAddress : undefined) ||
       localStorage.getItem(keys.serverAddress) ||
       defaults.serverAddress ||
       "127.0.0.1:18000",

@@ -1,9 +1,11 @@
 {
   "name": "echo-agent-root",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Echo Agent - Root Workspace",
   "private": true,
   "scripts": {
+    "dev:launcher": "node scripts/start-launcher.cjs",
+    "test:launcher": "cd frontend && npm run test:launcher",
     "frontend:install": "cd frontend && npm install",
     "frontend:start": "cd frontend && npm start",
     "launcher:start": "cd frontend && npm run start:launcher",
