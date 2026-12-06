@@ -1,7 +1,7 @@
 # frontend-design-system Specification
 
 ## Purpose
-TBD - created by archiving change rebuild-dual-mode-frontend. Update Purpose after archive.
+Define shared visual tokens, accessible controls, responsive layouts and restrained motion across the daily and workbench desktop interfaces.
 ## Requirements
 ### Requirement: Visual decisions use shared design tokens
 The frontend SHALL define shared tokens for color, typography, spacing, radius, elevation, z-index and motion. Components MUST use semantic tokens for interactive and status states instead of accumulating unrelated literal values.

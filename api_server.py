@@ -26,6 +26,10 @@ import speech_recognition as sr
 import io
 import time
 import threading
+import concurrent.futures
+from contextlib import suppress
+from core.runtime import stream_agent, call_agent, agent_execution
+from core.service_errors import ServiceError, service_error, close_service
 from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
@@ -220,6 +224,10 @@ task_manager = TaskManager()
 
 @app.on_event("shutdown")
 def shutdown_visual_control_runtime():
+    task_manager.shutdown()
+    shutdown = getattr(agent, "shutdown", None)
+    if callable(shutdown):
+        shutdown()
     manager = getattr(agent, "visual_control_manager", None)
     if manager is not None:
         manager.shutdown()
@@ -290,7 +298,6 @@ def _transcribe_audio(audio_bytes: bytes) -> str:
         return result.text if hasattr(result, "text") else (result.get("text") if isinstance(result, dict) else "")
     raise ValueError(f"Unsupported STT provider: {provider}")
 
-observer_state = observer_core.ObserverState()
 
 def sanitize_text_for_tts(text: str) -> str:
     """
@@ -320,7 +327,7 @@ def sanitize_text_for_tts(text: str) -> str:
     
     return text
 
-vision_service = VisionService()
+vision_service = agent.vision
 
 
 class RuntimeConfigUpdate(BaseModel):
@@ -435,10 +442,18 @@ def _apply_runtime_config(update: RuntimeConfigUpdate):
 
     if changed:
         # 仅重建受配置影响的服务，避免不必要的重启。
+        close_service(agent.llm)
+        close_service(agent.vision)
         agent.llm = LLMService()
-        agent.vision = VisionService()
+        try:
+            agent.vision = VisionService()
+        except Exception:
+            agent.vision = None
+            agent._capability_errors['vision'] = 'initialization_failed'
+        else:
+            getattr(agent, '_capability_errors', {}).pop('vision', None)
         global vision_service
-        vision_service = VisionService()
+        vision_service = agent.vision
 
     return changed
 
@@ -475,7 +490,10 @@ async def _process_observer_payload(
     image_bytes: bytes,
     mime_type: str,
     change_detector,
+    cancel_signal=None,
+    state=None,
 ):
+    cancel_signal = cancel_signal or threading.Event()
     game_context = _normalize_observer_game_context(message_data)
     source_type = "auto_observe" if message_data.get("type") == "auto_observe" else "screen"
     source_title = game_context.get("name", "General")
@@ -484,7 +502,7 @@ async def _process_observer_payload(
         vision_service=vision_service,
         change_detector=change_detector,
     )
-    result, decision = pipeline.observe(
+    result, decision = await call_agent(agent, lambda: pipeline.observe(
         ObservationRequest(
             image_bytes=image_bytes,
             mime_type=mime_type,
@@ -492,12 +510,13 @@ async def _process_observer_payload(
             game_context=game_context,
             source_type=source_type,
             source_title=source_title,
+            source_id=str(message_data.get('source_id') or '')[:300],
         ),
-        observer_state=observer_state,
-        now_ts=time.time(),
-        apply_change_filter=True,
+        observer_state=state if state is not None else observer_core.ObserverState(),
+        now_ts=time.monotonic(),
+        apply_change_filter=False,
         use_policy=True,
-    )
+    ), cancel_signal)
 
     if result.skipped:
         return None
@@ -511,7 +530,10 @@ async def _process_observer_payload(
             source_type=result.source_type,
             source_title=result.source_title,
             error_type=result.error_type or "observer_error",
+            retryable=result.retryable,
         ))
+        await websocket.send_json({'type': 'warning', 'service': 'vision',
+            'error_type': result.error_type, 'retryable': result.retryable, 'content': result.message})
         return None
 
     print(f"[Observer] Category: {result.category}, Desc: {result.description}")
@@ -537,7 +559,7 @@ async def _process_observer_payload(
         return _build_observer_chat_input(result, decision)
 
     if decision.action == "record":
-        agent.add_observation_to_context(result.description)
+        await call_agent(agent, lambda: agent.add_observation_to_context(result.description), cancel_signal)
         print(f"[Observer] Silent observation recorded (Category: {result.category})")
         await websocket.send_json(_runtime_trace_event(
             "observer_record",
@@ -559,17 +581,56 @@ async def websocket_endpoint(websocket: WebSocket):
     print("WebSocket connected")
     connection_id = secrets.token_urlsafe(18)
     change_detector = observer_core.ObserverChangeDetector()
+    observer_state = observer_core.ObserverState()
     connection_loop = asyncio.get_running_loop()
     connection_thread_id = threading.get_ident()
+    connection_cancel = threading.Event()
+    incoming = asyncio.Queue(maxsize=16)
+    handler_task = asyncio.current_task()
+    tts_task = None
+    observation_epoch = 0
+
+    async def receive_messages():
+        nonlocal observation_epoch
+        try:
+            while True:
+                data = await websocket.receive_text()
+                try:
+                    packet = json.loads(data)
+                except (ValueError, TypeError):
+                    packet = None
+                if isinstance(packet, dict) and packet.get('type') == 'observer_reset':
+                    observation_epoch += 1
+                    observer_state.reset_context()
+                    continue
+                incoming.put_nowait((data, observation_epoch))
+        except asyncio.QueueFull:
+            await websocket.close(code=1013, reason="Too many pending requests")
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            if not connection_cancel.is_set():
+                connection_cancel.set()
+                handler_task.cancel()
+
+    receiver = asyncio.create_task(receive_messages())
     
     try:
         while True:
             # 接收消息
-            data = await websocket.receive_text()
+            data, queued_observation_epoch = await incoming.get()
             message_data = json.loads(data)
             
             user_input = message_data.get("content", "")
             msg_type = message_data.get("type", "text") # text, image, audio, auto_observe
+            if (msg_type == 'auto_observe' or (msg_type == 'image' and message_data.get('mode') == 'observer')) and queued_observation_epoch != observation_epoch:
+                continue
+            if msg_type == 'observer_reset':
+                observer_state.reset_context()
+                change_detector = observer_core.ObserverChangeDetector()
+                continue
             enable_tts = message_data.get("enable_tts", False) # 接收前端开关状态
             allow_behavior_memory = True
             allow_l0 = False
@@ -579,11 +640,23 @@ async def websocket_endpoint(websocket: WebSocket):
                 if threading.get_ident() == connection_thread_id:
                     pending_trace_events.append(event)
                     return
+                if connection_cancel.is_set() or connection_loop.is_closed():
+                    return
                 send = websocket.send_json(event)
                 try:
-                    asyncio.run_coroutine_threadsafe(send, connection_loop)
+                    future = asyncio.run_coroutine_threadsafe(send, connection_loop)
                 except RuntimeError:
                     send.close()
+                    return
+                while not connection_cancel.is_set():
+                    try:
+                        future.result(timeout=.05)
+                        return
+                    except concurrent.futures.TimeoutError:
+                        continue
+                    except Exception:
+                        return
+                future.cancel()
 
             async def flush_trace_events():
                 while pending_trace_events:
@@ -679,12 +752,12 @@ async def websocket_endpoint(websocket: WebSocket):
                     })
                     continue
                 try:
-                    for chunk in agent.resolve_tool_confirmation(
+                    async for chunk in stream_agent(agent, lambda: agent.resolve_tool_confirmation(
                         confirmation_id.strip(),
                         approved,
                         connection_id,
                         event_sink=queue_trace_event,
-                    ):
+                    ), connection_cancel):
                         await flush_trace_events()
                         await websocket.send_json({
                             "type": "chunk",
@@ -706,9 +779,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     })
                 except Exception as e:
                     await websocket.send_json({
-                        "type": "tool_confirmation_error",
-                        "error_type": "confirmation_resume_error",
-                        "message": f"恢复工具调用失败：{str(e)}",
+                        "type": "error",
+                        "content": service_error('llm', e).message,
+                        **service_error('llm', e).to_dict(),
                     })
                 continue
 
@@ -723,6 +796,10 @@ async def websocket_endpoint(websocket: WebSocket):
             # 用户主动交互，重置冷却时间
             is_observer_image = msg_type == "image" and message_data.get("mode") == "observer"
             if msg_type in ["text", "audio"] or (msg_type == "image" and not is_observer_image):
+                if tts_task is not None and not tts_task.done():
+                    tts_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await tts_task
                 observer_state.reset_cooldown()
 
             # 处理自动观察 (Auto Observe)
@@ -735,15 +812,17 @@ async def websocket_endpoint(websocket: WebSocket):
                         image_bytes,
                         mime_type,
                         change_detector,
+                        connection_cancel,
+                        observer_state,
                     )
                     if observe_input:
-                        for chunk in agent.chat(
+                        async for chunk in stream_agent(agent, lambda: agent.chat(
                             observe_input,
                             allow_behavior_memory=True,
                             allow_l0=True,
                             event_sink=queue_trace_event,
                             confirmation_owner=connection_id,
-                        ):
+                        ), connection_cancel):
                             await flush_trace_events()
                             await websocket.send_json({
                                 "type": "chunk",
@@ -760,7 +839,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     continue
 
                 except Exception as e:
-                    print(f"[Observer] Error: {str(e)}")
+                    error = service_error('vision', e)
+                    await websocket.send_json({'type': 'error', 'content': error.message, **error.to_dict()})
                     continue
 
             # 处理语音消息 (STT)
@@ -869,15 +949,17 @@ async def websocket_endpoint(websocket: WebSocket):
                             image_bytes,
                             mime_type,
                             change_detector,
+                            connection_cancel,
+                            observer_state,
                         )
                         if observe_input:
-                            for chunk in agent.chat(
+                            async for chunk in stream_agent(agent, lambda: agent.chat(
                                 observe_input,
                                 allow_behavior_memory=True,
                                 allow_l0=True,
                                 event_sink=queue_trace_event,
                                 confirmation_owner=connection_id,
-                            ):
+                            ), connection_cancel):
                                 await flush_trace_events()
                                 await websocket.send_json({
                                     "type": "chunk",
@@ -897,7 +979,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     else:
                         # 手动模式：总是回复
                         full_response = ""
-                        for chunk in agent.process_image(image_bytes, mime_type, allow_behavior_memory=allow_behavior_memory, allow_l0=allow_l0):
+                        async for chunk in stream_agent(agent, lambda: agent.process_image(image_bytes, mime_type, allow_behavior_memory=allow_behavior_memory, allow_l0=allow_l0), connection_cancel):
                             full_response += chunk
                             await websocket.send_json({
                                 "type": "chunk",
@@ -913,10 +995,11 @@ async def websocket_endpoint(websocket: WebSocket):
                     })
                     
                 except Exception as e:
-                    error_msg = f"Image Error: {str(e)}"
+                    error = service_error('vision', e)
                     await websocket.send_json({
                         "type": "error",
-                        "content": error_msg
+                        "content": error.message,
+                        **error.to_dict(),
                     })
 
             # 处理文本对话
@@ -924,10 +1007,26 @@ async def websocket_endpoint(websocket: WebSocket):
                 # 流式回复 + TTS 分句缓冲
                 full_response = ""
                 tts_buffer = ""
-                tts_queue: asyncio.Queue = asyncio.Queue()
+                tts_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
                 
                 # 启动 TTS 消费者任务 (Single Worker)
-                tts_task = asyncio.create_task(tts_worker(websocket, tts_queue, tts_service))
+                tts_task = (asyncio.create_task(tts_worker(websocket, tts_queue, tts_service))
+                            if enable_tts else None)
+                tts_overflow = False
+
+                async def enqueue_speech(sequence_id, text):
+                    nonlocal tts_overflow
+                    if tts_overflow:
+                        return
+                    # Reserve one slot for the terminal sentinel. Slow speech must
+                    # never block text delivery, and later audio must not skip IDs.
+                    if tts_queue.qsize() >= tts_queue.maxsize - 1:
+                        tts_overflow = True
+                        await websocket.send_json({'type': 'warning', 'service': 'tts',
+                            'error_type': 'audio_queue_full', 'retryable': False,
+                            'content': '语音处理较慢，已省略后续语音，文字继续。'})
+                        return
+                    tts_queue.put_nowait((sequence_id, text))
 
                 # 优化分句正则：更细粒度的切分，支持逗号、分号，但保留句子结构
                 # 匹配：句号、问号、感叹号、换行符、逗号、分号
@@ -938,13 +1037,13 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 try:
                     chunk_id = 0
-                    for chunk in agent.chat(
+                    async for chunk in stream_agent(agent, lambda: agent.chat(
                         user_input,
                         allow_behavior_memory=allow_behavior_memory,
                         allow_l0=allow_l0,
                         event_sink=queue_trace_event,
                         confirmation_owner=connection_id,
-                    ):
+                    ), connection_cancel):
                         full_response += chunk
                         tts_buffer += chunk
                         await flush_trace_events()
@@ -976,7 +1075,7 @@ async def websocket_endpoint(websocket: WebSocket):
                                     
                                     if clean_sentence:
                                         # 放入队列，生产者不等待
-                                        await tts_queue.put((chunk_id, clean_sentence))
+                                        await enqueue_speech(chunk_id, clean_sentence)
                                         chunk_id += 1
 
                         await asyncio.sleep(0.01)
@@ -986,14 +1085,12 @@ async def websocket_endpoint(websocket: WebSocket):
                         raw_sentence = tts_buffer.strip()
                         clean_sentence = sanitize_text_for_tts(raw_sentence)
                         if clean_sentence:
-                            await tts_queue.put((chunk_id, clean_sentence))
+                            await enqueue_speech(chunk_id, clean_sentence)
                             chunk_id += 1
                     
                     # 发送哨兵，通知 Worker 结束
                     if enable_tts:
-                        await tts_queue.put(None)
-                        # 等待 TTS 任务全部完成
-                        await tts_task
+                        tts_queue.put_nowait(None)
                     
                     # 发送结束标记
                     await flush_trace_events()
@@ -1004,28 +1101,41 @@ async def websocket_endpoint(websocket: WebSocket):
                     })
                     
                 except Exception as e:
-                    error_msg = f"Error: {str(e)}"
-                    print(error_msg)
+                    error = service_error('llm', e)
                     queue_trace_event(_runtime_trace_event(
                         "error",
                         level="error",
-                        message=error_msg,
-                        error_type="websocket_text_error",
+                        **error.to_dict(),
                     ))
                     await flush_trace_events()
                     await websocket.send_json({
                         "type": "error",
-                        "content": error_msg
+                        "content": error.message,
+                        **error.to_dict(),
                     })
                     # 确保取消后台任务
-                    if 'tts_task' in locals() and not tts_task.done():
+                    if tts_task is not None and not tts_task.done():
                         tts_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await tts_task
                         
+    except asyncio.CancelledError:
+        if not connection_cancel.is_set():
+            raise
     except WebSocketDisconnect:
         print("WebSocket disconnected")
     except Exception as e:
         print(f"WebSocket error: {e}")
     finally:
+        observer_state.reset_context()
+        connection_cancel.set()
+        receiver.cancel()
+        with suppress(asyncio.CancelledError):
+            await receiver
+        if tts_task is not None and not tts_task.done():
+            tts_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await tts_task
         cancelled = agent.cancel_pending_confirmations(connection_id)
         if cancelled:
             print(f"WebSocket disconnected; cancelled {cancelled} pending confirmations")
@@ -1041,6 +1151,7 @@ async def tts_worker(websocket: WebSocket, queue: asyncio.Queue, service: TTSSer
     """
     单线程消费 TTS 任务队列，确保 GPU 不过载
     """
+    degraded = False
     while True:
         item = await queue.get()
         if item is None:
@@ -1048,6 +1159,9 @@ async def tts_worker(websocket: WebSocket, queue: asyncio.Queue, service: TTSSer
             break
             
         chunk_id, text = item
+        if degraded:
+            queue.task_done()
+            continue
         try:
             await websocket.send_json(_runtime_trace_event(
                 "tts_start",
@@ -1057,6 +1171,8 @@ async def tts_worker(websocket: WebSocket, queue: asyncio.Queue, service: TTSSer
             ))
             # 串行调用 TTS (耗时操作)
             audio_base64 = await service.text_to_speech(text)
+            if not audio_base64:
+                raise ServiceError('tts', 'invalid_response')
             
             if audio_base64:
                 await websocket.send_json(_runtime_trace_event(
@@ -1071,19 +1187,19 @@ async def tts_worker(websocket: WebSocket, queue: asyncio.Queue, service: TTSSer
                     "content": audio_base64
                 })
         except Exception as e:
-            error_msg = f"TTS Worker Error: {str(e)}"
-            print(error_msg)
+            degraded = True
+            error = service_error('tts', e)
             try:
                 await websocket.send_json(_runtime_trace_event(
                     "tts_error",
                     level="error",
-                    message=error_msg,
-                    error_type="tts_exception",
+                    **error.to_dict(),
                     sequence_id=chunk_id,
                 ))
                 await websocket.send_json({
-                    "type": "error",
-                    "content": "语音生成失败，请检查 TTS 服务连接"
+                    "type": "warning",
+                    "content": "语音生成失败，文字仍可继续；未切换语音供应商。",
+                    **error.to_dict(),
                 })
             except Exception:
                 return
@@ -1092,7 +1208,13 @@ async def tts_worker(websocket: WebSocket, queue: asyncio.Queue, service: TTSSer
                     
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "model": config.PRIMARY_MODEL_NAME}
+    capabilities = EchoAgent.capability_status(agent)
+    error = getattr(tts_service, 'last_error', None)
+    provider = tts_service.provider if tts_service.provider in ('edge', 'gpt-sovits') else 'unknown'
+    capabilities['tts'] = {'status': 'degraded' if error else ('configured' if provider != 'unknown' else 'unavailable'),
+        'reason': error or (None if provider != 'unknown' else 'not_configured'), 'provider': provider, 'optional': True,
+        'automatic_fallback': False}
+    return {"status": "ok", "model": config.PRIMARY_MODEL_NAME, "capabilities": capabilities}
 
 @app.post("/auth/ws-ticket")
 def issue_ws_ticket(
@@ -1137,7 +1259,8 @@ def get_runtime_config_status(
 @app.post("/runtime-config")
 def update_runtime_config(update: RuntimeConfigUpdate, request: Request, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")):
     _require_write_access(request, x_admin_token)
-    changed = _apply_runtime_config(update)
+    with agent_execution(agent, threading.Event()):
+        changed = _apply_runtime_config(update)
     return {
         "ok": True,
         "changed": changed,
@@ -1284,13 +1407,13 @@ def resolve_task_confirmation(
     return {"ok": True, "task": task}
 
 try:
-    app.mount("/ui", StaticFiles(directory="frontend", html=True), name="static")
+    app.mount("/ui", StaticFiles(directory=os.path.join(config.PROJECT_ROOT, "frontend"), html=True), name="static")
 except Exception as e:
     print(f"Warning: Failed to mount frontend static files: {e}")
 
 @app.get("/")
 async def root():
-    return RedirectResponse(url="/ui/index.html")
+    return RedirectResponse(url="/ui/renderer/index.html")
 
 if __name__ == "__main__":
     reload_enabled = os.getenv("ECHO_RELOAD", "").strip().lower() in {"1", "true", "yes", "on"}

@@ -1,5 +1,8 @@
 const { app, BrowserWindow, screen, ipcMain, desktopCapturer, dialog } = require('electron');
 const path = require('path');
+const { pathToFileURL } = require('node:url');
+const policy = require('./ipc-policy.cjs');
+const { CaptureController } = require('./capture-controller.cjs');
 const { developmentOrigin } = require('./dev-renderer');
 
 function loadRenderer(window, file, query = {}) {
@@ -7,8 +10,10 @@ function loadRenderer(window, file, query = {}) {
     if (origin) {
         const url = new URL(file, `${origin}/`);
         Object.entries(query).forEach(([key, value]) => url.searchParams.set(key, value));
+        window._echoPage = url.toString();
         return window.loadURL(url.toString());
     }
+    window._echoPage = pathToFileURL(path.join(__dirname, 'renderer', file)).href;
     return window.loadFile(path.join(__dirname, 'renderer', file), { query });
 }
 
@@ -19,6 +24,75 @@ let dailyBoundsBeforeWorkbench = null;
 let mousePollInterval = null;
 let ipcHandlersInstalled = false;
 let visualExecutionHandoff = null;
+let motionList = null;
+const captureController = new CaptureController(
+    (options) => desktopCapturer.getSources(options),
+    () => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('capture-revoked');
+    },
+);
+
+function roleWindow(channel) {
+    if (['trace-window-ready', 'trace-window-clear-request'].includes(channel)) return traceWindow;
+    if (channel === 'trigger-motion') return motionWindow;
+    return mainWindow;
+}
+
+function handleFor(channel, handler) {
+    ipcMain.handle(channel, (event, ...args) => {
+        const window = roleWindow(channel);
+        if (!policy.trustedSender(event, window, window?._echoPage)) throw new Error('Unauthorized IPC sender');
+        return handler(event, ...args);
+    });
+}
+
+function onFor(channel, handler) {
+    ipcMain.on(channel, (event, ...args) => {
+        const window = roleWindow(channel);
+        if (policy.trustedSender(event, window, window?._echoPage)) handler(event, ...args);
+    });
+}
+
+function secureWindow(window, role) {
+    const contents = window.webContents;
+    const trustedFrame = (frame) => !!frame && policy.trustedSender({ sender: contents, senderFrame: frame }, window, window._echoPage);
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.on('will-navigate', (event, url) => {
+        if (!policy.samePage(url, window._echoPage)) event.preventDefault();
+    });
+    if (role === 'main') {
+        contents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+            if (mainFrame && !inPlace) captureController.revoke();
+        });
+        contents.on('render-process-gone', () => captureController.revoke());
+    }
+    const allowed = (webContents, permission, details = {}) => {
+        if (webContents !== contents || !trustedFrame(contents.mainFrame) || details.isMainFrame === false) return false;
+        if (details.requestingUrl && !policy.samePage(details.requestingUrl, window._echoPage)) return false;
+        if (permission === 'clipboard-sanitized-write') return role === 'main' || role === 'trace';
+        if (role !== 'main') return false;
+        if (permission === 'display-capture') return !!captureController.selected;
+        if (permission === 'media') {
+            const types = details.mediaTypes || [details.mediaType];
+            // Electron 39 also checks 'media/video' for desktop streams.
+            // The display-media handler below binds its grant to the selected source.
+            return (types.length > 0 && types.every((type) => type === 'audio')) || !!captureController.selected;
+        }
+        return false;
+    };
+    contents.session.setPermissionCheckHandler((wc, permission, _origin, details) => allowed(wc, permission, details));
+    contents.session.setPermissionRequestHandler((wc, permission, callback, details) => callback(allowed(wc, permission, details)));
+    contents.session.setDisplayMediaRequestHandler(async (request, callback) => {
+        try {
+            if (role !== 'main' || !trustedFrame(request.frame) || !request.videoRequested
+                || request.audioRequested || !request.userGesture) return callback({});
+            const generation = captureController.generation;
+            const source = await captureController.take();
+            if (!source || generation !== captureController.generation || !trustedFrame(request.frame)) return callback({});
+            callback({ video: source });
+        } catch { callback({}); }
+    });
+}
 
 const SHELL_SIZES = {
     daily: { width: 380, height: 570 },
@@ -123,24 +197,17 @@ function installIpcHandlers() {
     }
     ipcHandlersInstalled = true;
 
-    ipcMain.handle('get-screen-source-id', async () => {
-        try {
-            const sources = await desktopCapturer.getSources({ types: ['screen'] });
-            const source = sources[0];
-            return source ? source.id : null;
-        } catch (error) {
-            console.error('Failed to get screen sources:', error);
-            return null;
-        }
-    });
+    handleFor('list-capture-sources', async () => captureController.list());
+    handleFor('select-capture-source', async (_event, id) => captureController.select(id));
+    handleFor('revoke-capture-source', () => captureController.revoke(false));
 
-    ipcMain.on('close-app', () => {
+    onFor('close-app', () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.close();
         }
     });
 
-    ipcMain.handle('select-workspace-directory', async () => {
+    handleFor('select-workspace-directory', async () => {
         try {
             const result = await dialog.showOpenDialog(mainWindow || undefined, {
                 title: '选择工作目录',
@@ -156,13 +223,14 @@ function installIpcHandlers() {
         }
     });
 
-    ipcMain.handle('prepare-visual-execution', prepareVisualExecutionHandoff);
-    ipcMain.handle('restore-visual-execution', async () => {
+    handleFor('prepare-visual-execution', prepareVisualExecutionHandoff);
+    handleFor('restore-visual-execution', async () => {
         restoreVisualExecutionHandoff();
         return true;
     });
 
-    ipcMain.handle('set-shell-mode', async (event, mode) => {
+    handleFor('set-shell-mode', async (event, mode) => {
+        if (!['daily', 'workbench'].includes(mode)) return false;
         if (!mainWindow || mainWindow.isDestroyed()) {
             return false;
         }
@@ -192,7 +260,7 @@ function installIpcHandlers() {
         return true;
     });
 
-    ipcMain.handle('open-trace-window', async () => {
+    handleFor('open-trace-window', async () => {
         if (traceWindow && !traceWindow.isDestroyed()) {
             traceWindow.focus();
             if (mainWindow && !mainWindow.isDestroyed()) {
@@ -210,12 +278,15 @@ function installIpcHandlers() {
             autoHideMenuBar: true,
             resizable: true,
             webPreferences: {
-                preload: path.join(__dirname, 'preload.js'),
+                preload: path.join(__dirname, 'preload-trace.js'),
+                partition: 'echo-trace',
                 nodeIntegration: false,
                 contextIsolation: true,
+                sandbox: true,
             },
         });
 
+        secureWindow(traceWindow, 'trace');
         loadRenderer(traceWindow, 'trace-window.html');
         traceWindow.webContents.on('did-finish-load', () => {
             if (mainWindow && !mainWindow.isDestroyed()) {
@@ -231,25 +302,30 @@ function installIpcHandlers() {
         return true;
     });
 
-    ipcMain.on('trace-window-update', (event, payload) => {
+    onFor('trace-window-update', (event, payload) => {
+        payload = policy.tracePayload(payload);
+        if (!payload) return;
         if (traceWindow && !traceWindow.isDestroyed()) {
             traceWindow.webContents.send('trace-events', payload || {});
         }
     });
 
-    ipcMain.on('trace-window-ready', () => {
+    onFor('trace-window-ready', () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('trace-window-ready');
         }
     });
 
-    ipcMain.on('trace-window-clear-request', () => {
+    onFor('trace-window-clear-request', () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('trace-window-clear-request');
         }
     });
 
-    ipcMain.on('open-motion-window', (event, motions) => {
+    onFor('open-motion-window', (event, motions) => {
+        motions = policy.motionDefinitions(motions);
+        if (!motions) return;
+        motionList = motions;
         if (motionWindow && !motionWindow.isDestroyed()) {
             motionWindow.focus();
             motionWindow.webContents.send('init-motions', motions);
@@ -262,13 +338,17 @@ function installIpcHandlers() {
             title: 'Echo Motion',
             autoHideMenuBar: true,
             webPreferences: {
-                preload: path.join(__dirname, 'preload.js'),
+                preload: path.join(__dirname, 'preload-motion.js'),
+                partition: 'echo-motion',
                 nodeIntegration: false,
                 contextIsolation: true,
+                sandbox: true,
             },
         });
 
-        motionWindow.loadFile('motion.html');
+        secureWindow(motionWindow, 'motion');
+        motionWindow._echoPage = pathToFileURL(path.join(__dirname, 'motion.html')).href;
+        motionWindow.loadFile(path.join(__dirname, 'motion.html'));
         motionWindow.webContents.on('did-finish-load', () => {
             motionWindow.webContents.send('init-motions', motions);
         });
@@ -277,7 +357,9 @@ function installIpcHandlers() {
         });
     });
 
-    ipcMain.on('trigger-motion', (event, data) => {
+    onFor('trigger-motion', (event, data) => {
+        data = policy.motionSelection(data, motionList);
+        if (!data) return;
         if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('play-motion', data);
         }
@@ -300,10 +382,12 @@ function createWindow({ mode = 'desktop', defaultServerAddress = '', showDevTool
             preload: path.join(__dirname, 'preload.js'),
             nodeIntegration: false,
             contextIsolation: true,
+            sandbox: true,
             backgroundThrottling: false,
         },
     });
 
+    secureWindow(mainWindow, 'main');
     mainWindow.setAlwaysOnTop(true, 'screen-saver');
     mainWindow.setMenu(null);
     mainWindow.webContents.on('did-finish-load', () => {
@@ -325,6 +409,7 @@ function createWindow({ mode = 'desktop', defaultServerAddress = '', showDevTool
     startGlobalMousePolling();
 
     mainWindow.on('closed', () => {
+        captureController.revoke();
         if (visualExecutionHandoff) {
             clearTimeout(visualExecutionHandoff.timeout);
             visualExecutionHandoff = null;

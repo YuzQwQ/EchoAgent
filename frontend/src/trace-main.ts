@@ -13,11 +13,11 @@ const TraceWindowApp = defineComponent({
         ? events.value
         : events.value.filter((event) => event.level !== "debug"),
     );
-    const unsubscribe = window.echoDesktop.onTraceEvents((payload) => {
+    const unsubscribe = window.echoTrace.onTraceEvents((payload) => {
       events.value = (payload.events || []) as TraceEvent[];
     });
     window.addEventListener("beforeunload", unsubscribe, { once: true });
-    window.echoDesktop.traceWindowReady();
+    window.echoTrace.ready();
     const copy = async () =>
       navigator.clipboard.writeText(
         visible.value
@@ -52,7 +52,7 @@ const TraceWindowApp = defineComponent({
               "button",
               {
                 title: "清空日志",
-                onClick: () => window.echoDesktop.requestTraceClear(),
+                onClick: () => window.echoTrace.requestTraceClear(),
               },
               [h(Trash2, { size: 16 })],
             ),

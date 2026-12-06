@@ -6,19 +6,40 @@ from core.vault.adapter import (
     VaultPathError,
     VaultSectionError,
 )
-from core.vault.config import VaultConfig, load_vault_config
+from core.vault.config import (
+    DEFAULT_CONFIG_PATH,
+    VAULT_MARKER,
+    VaultConfig,
+    VaultLayout,
+    VaultRootError,
+    describe_vault_config,
+    detect_vault_root,
+    discover_vault_layout,
+    load_vault_config,
+    relative_root_value,
+    resolve_vault_root,
+)
 from core.vault.models import VaultContextDocument, VaultPage, VaultSearchResult
 
 __all__ = [
+    "DEFAULT_CONFIG_PATH",
+    "VAULT_MARKER",
     "VaultAccessDeniedError",
     "VaultAdapter",
     "VaultConfig",
     "VaultContextDocument",
     "VaultError",
+    "VaultLayout",
     "VaultNotFoundError",
     "VaultPage",
     "VaultPathError",
+    "VaultRootError",
     "VaultSearchResult",
     "VaultSectionError",
+    "describe_vault_config",
+    "detect_vault_root",
+    "discover_vault_layout",
     "load_vault_config",
+    "relative_root_value",
+    "resolve_vault_root",
 ]

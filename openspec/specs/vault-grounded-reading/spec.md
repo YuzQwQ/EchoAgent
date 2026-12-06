@@ -1,7 +1,7 @@
 # vault-grounded-reading Specification
 
 ## Purpose
-TBD - created by archiving change improve-vault-grounded-reading. Update Purpose after archive.
+Define source-grounded Vault reading with stable section references, bounded Markdown extraction and explicit evidence for model answers.
 ## Requirements
 ### Requirement: Search candidates expose stable section locations
 Vault 搜索结果 SHALL 为每个候选返回 `heading`、`heading_level`、`line_start` 和 `match_line`，行号 MUST 使用 1-based 表示，并 SHALL 标记候选需要进一步读取原文。

@@ -69,6 +69,9 @@ onBeforeUnmount(() => tasks.stopPolling());
 
 <template>
   <section class="task-panel">
+    <p class="task-lifetime-note">
+      任务记录和结果仅在本次后端运行期间保留，重启后清空，且不会自动续跑。需要保留的结果请及时复制。
+    </p>
     <form class="task-create" @submit.prevent="submit">
       <div class="task-create-fields">
         <input
@@ -220,6 +223,14 @@ onBeforeUnmount(() => tasks.stopPolling());
   min-height: 0;
   overflow-y: auto;
   background: var(--color-surface);
+}
+
+.task-lifetime-note {
+  margin: 0;
+  padding: 10px 18px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.6;
 }
 .task-create {
   position: sticky;

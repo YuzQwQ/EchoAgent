@@ -178,9 +178,18 @@ class VisualWindowControlService:
             raise ControlValidationError("missing_objective", "objective is required")
         if len(objective) > config.VISUAL_CONTROL_MAX_OBJECTIVE_CHARS:
             raise ControlValidationError("objective_too_long", "objective exceeds the configured limit")
+        if allowed_actions is None:
+            raise ControlValidationError("missing_action_scope", "An explicit action allowlist is required")
         action_scope = canonicalize_action_types(allowed_actions)
-        key_scope = canonicalize_keys(allowed_keys)
-        button_scope = canonicalize_buttons(allowed_buttons)
+        keyboard = action_scope.intersection({ActionType.KEY_PRESS, ActionType.KEY_HOLD})
+        if keyboard and allowed_keys is None:
+            raise ControlValidationError("missing_key_scope", "Keyboard actions require an explicit key allowlist")
+        if ActionType.CLICK in action_scope and allowed_buttons is None:
+            raise ControlValidationError("missing_button_scope", "Click actions require an explicit mouse-button allowlist")
+        key_scope = canonicalize_keys(allowed_keys) if keyboard else frozenset()
+        if len(key_scope) > config.VISUAL_CONTROL_LEASE_MAX_KEYS:
+            raise ControlValidationError("key_scope_too_large", "The key allowlist exceeds the displayable maximum")
+        button_scope = canonicalize_buttons(allowed_buttons) if ActionType.CLICK in action_scope else frozenset()
         target = self.resolver.resolve(window_title)
         target = self.resolver.revalidate(target, require_foreground=False)
         self._trace(

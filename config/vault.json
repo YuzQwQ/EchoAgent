@@ -1,17 +1,12 @@
 {
-  "root": "D:\\develop\\ObsidianAgentVault",
+  "root": "../EchoWarehouse",
+  "auto_discover": true,
   "context_files": [
-    "wiki/hot.md",
-    "index.md"
+    "欢迎.md"
   ],
-  "readable_dirs": [
-    "wiki",
-    "plans",
-    "reviews",
-    "ideas"
-  ],
+  "readable_dirs": [],
   "readable_files": [
-    "index.md"
+    "欢迎.md"
   ],
   "denied": [
     ".raw",

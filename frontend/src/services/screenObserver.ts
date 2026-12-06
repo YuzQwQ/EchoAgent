@@ -1,5 +1,6 @@
 import type { AgentClient } from "./agentClient";
-import { desktop } from "./electronBridge";
+import { desktop, type CaptureSource } from "./electronBridge";
+import policy from "../../../shared/observer-policy.json";
 
 export class ScreenObserver {
   private stream: MediaStream | null = null;
@@ -7,41 +8,71 @@ export class ScreenObserver {
   private timer: number | null = null;
   private previous: Uint8ClampedArray | null = null;
   private lastSend = 0;
+  private generation = 0;
+  private sourceIdentity = "";
 
   constructor(
     private readonly client: AgentClient,
     private readonly getGameName: () => string,
+    private readonly onState: (source: CaptureSource | null) => void = () => {},
   ) {}
 
-  async start(): Promise<void> {
-    if (this.stream) return;
-    const sourceId = await desktop.getScreenSourceId();
-    if (!sourceId) throw new Error("没有找到可观察的屏幕");
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        // Electron desktop capture constraints are Chromium extensions.
-        mandatory: {
-          chromeMediaSource: "desktop",
-          chromeMediaSourceId: sourceId,
-          maxWidth: 1920,
-          maxHeight: 1080,
-        },
-      } as MediaTrackConstraints,
-    });
-    this.video = document.createElement("video");
-    this.video.srcObject = this.stream;
-    await this.video.play();
-    this.schedule(150);
+  async start(source?: CaptureSource): Promise<void> {
+    if (!source) throw new Error("请先选择要观察的窗口或显示器");
+    this.stop();
+    const generation = this.generation;
+    try {
+      const selected = await desktop.selectCaptureSource(source.id);
+      if (generation !== this.generation) return;
+      if (!selected) throw new Error("所选来源已不可用，请重新选择");
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        audio: false,
+        video: { width: { max: 1920 }, height: { max: 1080 } },
+      });
+      if (generation !== this.generation) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      this.stream = stream;
+      this.video = document.createElement("video");
+      this.video.muted = true;
+      this.video.srcObject = stream;
+      stream.getTracks().forEach((track) =>
+        track.addEventListener(
+          "ended",
+          () => {
+            if (generation === this.generation) this.stop();
+          },
+          { once: true },
+        ),
+      );
+      await this.video.play();
+      if (generation !== this.generation) return;
+      this.sourceIdentity = `${selected.id}:${generation}`;
+      this.onState(selected);
+      this.schedule(150);
+    } catch (error) {
+      if (generation !== this.generation) return;
+      this.stop();
+      throw error;
+    }
   }
 
   stop(): void {
+    this.client.resetObserver?.();
+    this.sourceIdentity = "";
+    this.generation += 1;
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
-    this.stream?.getTracks().forEach((track) => track.stop());
+    const stream = this.stream;
     this.stream = null;
+    stream?.getTracks().forEach((track) => track.stop());
+    if (this.video) this.video.srcObject = null;
     this.video = null;
     this.previous = null;
+    this.lastSend = 0;
+    this.onState(null);
+    void desktop.revokeCaptureSource().catch(() => {});
   }
 
   private schedule(delay: number): void {
@@ -49,13 +80,14 @@ export class ScreenObserver {
   }
 
   private analyze(): void {
-    if (!this.video || this.video.readyState < 2) {
+    if (!this.stream || !this.video) return;
+    if (this.video.readyState < 2) {
       this.schedule(200);
       return;
     }
     const sample = document.createElement("canvas");
-    sample.width = 160;
-    sample.height = 90;
+    sample.width = policy.analysis_width;
+    sample.height = policy.analysis_height;
     const context = sample.getContext("2d", { willReadFrequently: true });
     if (!context) {
       this.schedule(250);
@@ -71,23 +103,40 @@ export class ScreenObserver {
     let changed = 0;
     if (this.previous) {
       for (let index = 0; index < current.length; index += 16) {
-        if (Math.abs(current[index] - this.previous[index]) > 25) changed += 1;
+        if (
+          Math.abs(current[index] - this.previous[index]) >
+          policy.pixel_diff_threshold
+        )
+          changed += 1;
       }
     }
     const ratio = this.previous ? changed / (current.length / 16) : 0;
     this.previous = new Uint8ClampedArray(current);
     const now = performance.now();
-    const eventType = ratio >= 0.03 ? "strong" : ratio >= 0.01 ? "medium" : "";
-    const minInterval = eventType === "strong" ? 800 : 2500;
+    const eventType =
+      ratio >= policy.change_strong
+        ? "strong"
+        : ratio >= policy.change_medium
+          ? "medium"
+          : "";
+    const minInterval =
+      eventType === "strong"
+        ? policy.strong_min_interval_ms
+        : policy.min_interval_ms;
     if (eventType && now - this.lastSend >= minInterval) {
       const frame = this.captureFrame();
       if (
         frame &&
-        this.client.sendObserverFrame(frame, eventType, this.getGameName())
+        this.client.sendObserverFrame(
+          frame,
+          eventType,
+          this.getGameName(),
+          this.sourceIdentity,
+        )
       )
         this.lastSend = now;
     }
-    this.schedule(ratio < 0.003 ? 250 : 100);
+    this.schedule(ratio < policy.change_light ? 250 : 100);
   }
 
   private captureFrame(): string | null {

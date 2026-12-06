@@ -1,3 +1,5 @@
+import json
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
@@ -206,7 +208,8 @@ class ContextAssembler:
         if removed_count:
             notice = (
                 f"【上下文预算】已省略 {removed_count} 条较早或可选上下文；"
-                "需要旧对话细节时请使用会话检索工具。"
+                "省略的工具可能已执行，勿据此重复有副作用操作，必要时先核实状态。"
+                "旧对话细节可用会话检索工具。"
             )[: self.COMPRESSION_NOTICE_MAX_CHARS]
             sources[ContextSource.POLICY].append({"role": "system", "content": notice})
         return sources, removed_by_source, removed_char_count
@@ -215,34 +218,50 @@ class ContextAssembler:
         self,
         messages: Sequence[Mapping[str, Any]],
     ) -> List[List[int]]:
-        protected = set()
-        if messages:
-            protected.add(0)
-        for index, message in enumerate(messages):
-            if message.get("role") == "system" or message.get("role") == "tool":
-                protected.add(index)
-            if message.get("tool_calls"):
-                protected.add(index)
-        for index in range(len(messages) - 1, -1, -1):
-            if messages[index].get("role") == "user":
-                protected.add(index)
-                break
-
+        # Older user turns can be omitted whole. Within the active turn, keep
+        # the user request and latest tool round, but allow older complete
+        # protocol groups to leave the model context. Pending calls live intact.
+        latest_user = next((i for i in range(len(messages) - 1, -1, -1)
+                            if messages[i].get("role") == "user"), 0)
+        boundaries = [0] + [i for i in range(1, latest_user)
+                            if messages[i].get("role") == "user"] + [latest_user]
         groups: List[List[int]] = []
-        current: List[int] = []
-        for index, message in enumerate(messages):
-            if index in protected:
-                if current:
-                    groups.append(current)
-                    current = []
-                continue
-            if message.get("role") == "user" and current:
-                groups.append(current)
-                current = []
-            current.append(index)
-        if current:
-            groups.append(current)
+        for start, stop in zip(boundaries, boundaries[1:]):
+            indices = [i for i in range(start, stop)
+                       if messages[i].get("role") != "system"]
+            if indices and self._complete_protocol_group(messages, indices):
+                groups.append(indices)
+
+        tool_starts = [i for i in range(latest_user, len(messages))
+                       if messages[i].get("role") == "assistant" and messages[i].get("tool_calls")]
+        for start, stop in zip(tool_starts, tool_starts[1:]):
+            indices = [i for i in range(start, stop)
+                       if messages[i].get("role") != "system"]
+            if self._complete_protocol_group(messages, indices):
+                groups.append(indices)
         return groups
+
+    @staticmethod
+    def _complete_protocol_group(messages, indices):
+        calls = Counter()
+        results = Counter()
+        outstanding = set()
+        valid = True
+        for i in indices:
+            message = messages[i]
+            for call in message.get("tool_calls") or []:
+                call_id = call.get("id")
+                if not call_id or call_id in calls:
+                    valid = False
+                calls[call_id] += 1
+                outstanding.add(call_id)
+            if message.get("role") == "tool":
+                call_id = message.get("tool_call_id")
+                if call_id not in outstanding:
+                    valid = False
+                outstanding.discard(call_id)
+                results[call_id] += 1
+        return valid and not outstanding and calls == results
 
     def _source_map(
         self,
@@ -298,7 +317,14 @@ class ContextAssembler:
         )
 
     def _message_chars(self, messages: Iterable[Mapping[str, Any]]) -> int:
-        return sum(len(str(message.get("content", ""))) for message in messages)
+        # Include tool names/arguments/IDs, which may dwarf textual content.
+        return sum(
+            len(str(message.get("content") or ""))
+            + (len(json.dumps(message["tool_calls"], ensure_ascii=False))
+               if message.get("tool_calls") else 0)
+            + len(str(message.get("tool_call_id", "")))
+            for message in messages
+        )
 
     def _approximate_tokens(self, char_count: int) -> int:
         return (char_count + 3) // 4 if char_count else 0

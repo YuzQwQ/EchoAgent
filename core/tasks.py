@@ -13,6 +13,8 @@ from typing import Any, Callable, Dict, Optional
 
 from config import config
 from core.agent import EchoAgent
+from core.runtime import agent_execution, ExecutionCancelled
+from core.service_errors import ServiceError
 from core.memory import InMemoryMemoryManager
 from core.tools.base import RuntimeMode
 from core.tools.confirmation import ConfirmationLookupError
@@ -266,7 +268,7 @@ class TaskManager:
                     )
                     if event.get(key) is not None
                 }
-                record.status = TaskStatus.WAITING_CONFIRMATION
+                # Mark waiting only after the generator has released its Agent.
                 record.activity = self._bounded(
                     event.get("message") or "等待工具确认",
                     self.max_activity_chars,
@@ -287,7 +289,7 @@ class TaskManager:
             execution = self._executions.get(task_id)
             if record is None or execution is None or execution.cancel_event.is_set():
                 return None
-            if record.status == TaskStatus.CANCELLED:
+            if record.status != TaskStatus.QUEUED:
                 return None
             record.status = TaskStatus.RUNNING
             record.started_at = record.started_at or _timestamp()
@@ -313,14 +315,19 @@ class TaskManager:
                 ):
                     return
                 execution.agent = agent
-            chunks = agent.chat(
-                prompt,
-                allow_behavior_memory=False,
-                allow_l0=False,
-                event_sink=lambda event: self._event_sink(task_id, event),
-                confirmation_owner=execution.owner_id,
-            )
-            self._consume_output(task_id, execution, chunks)
+            with agent_execution(agent, execution.cancel_event):
+                chunks = agent.chat(
+                    prompt,
+                    allow_behavior_memory=False,
+                    allow_l0=False,
+                    event_sink=lambda event: self._event_sink(task_id, event),
+                    confirmation_owner=execution.owner_id,
+                )
+                self._consume_output(task_id, execution, chunks)
+        except ExecutionCancelled:
+            return
+        except ServiceError as error:
+            self._fail_task(task_id, error, error.error_type)
         except Exception as error:
             error_type = (
                 "task_execution_failed"
@@ -342,14 +349,19 @@ class TaskManager:
             )
             return
         try:
-            chunks = agent.resolve_tool_confirmation(
-                confirmation_id,
-                approved,
-                execution.owner_id,
-                event_sink=lambda event: self._event_sink(task_id, event),
-            )
-            self._consume_output(task_id, execution, chunks)
+            with agent_execution(agent, execution.cancel_event):
+                chunks = agent.resolve_tool_confirmation(
+                    confirmation_id,
+                    approved,
+                    execution.owner_id,
+                    event_sink=lambda event: self._event_sink(task_id, event),
+                )
+                self._consume_output(task_id, execution, chunks)
+        except ExecutionCancelled:
+            return
         except ConfirmationLookupError as error:
+            self._fail_task(task_id, error, error.error_type)
+        except ServiceError as error:
             self._fail_task(task_id, error, error.error_type)
         except Exception as error:
             self._fail_task(task_id, error, "task_confirmation_resume_failed")

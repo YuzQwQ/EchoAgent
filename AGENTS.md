@@ -25,6 +25,6 @@ End that response with exactly one hidden marker:
 <!-- ECHO_VERSION_COMPLETE: vX.Y.Z -->
 ```
 
-Only emit this marker for an explicitly completed version. Do not emit it for ordinary implementation turns, planning, partial progress, test runs, or tentative version discussions. The repository Stop hook uses the marker to create a development log under `D:\develop\ObsidianAgentVault\wiki\projects\Echo\dev-log`.
+Only emit this marker for an explicitly completed version. Do not emit it for ordinary implementation turns, planning, partial progress, test runs, or tentative version discussions. The repository Stop hook uses the marker to create a development log under `wiki/projects/Echo/dev-log` inside the Obsidian Vault resolved from `config/vault.json` (overridable with `ECHO_DEV_LOG_DIR`). The Vault root follows the workspace, so it does not contain a machine-specific absolute path.
 
 The release summary must not contain API keys, tokens, passwords, authorization headers, or complete sensitive configuration values.

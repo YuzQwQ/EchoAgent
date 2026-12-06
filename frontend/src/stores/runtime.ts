@@ -9,6 +9,7 @@ export const useRuntimeStore = defineStore("runtime", () => {
   const generating = ref(false);
   const ttsEnabled = ref(false);
   const observerActive = ref(false);
+  const observerSource = ref("");
   const notice = ref("Echo 正在连接…");
 
   const connectionLabel = computed(() =>
@@ -34,6 +35,7 @@ export const useRuntimeStore = defineStore("runtime", () => {
     generating,
     ttsEnabled,
     observerActive,
+    observerSource,
     notice,
     connectionLabel,
     setMode,

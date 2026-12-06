@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 import DailyView from "./components/daily/DailyView.vue";
 import WorkbenchView from "./components/workbench/WorkbenchView.vue";
 import SettingsDialog from "./components/settings/SettingsDialog.vue";
 import ControlLeaseDialog from "./components/shared/ControlLeaseDialog.vue";
 import ToolConfirmationDialog from "./components/shared/ToolConfirmationDialog.vue";
+import CaptureSourceDialog from "./components/shared/CaptureSourceDialog.vue";
 import { AgentClient } from "./services/agentClient";
 import { AudioPlayer } from "./services/audioPlayer";
 import { ScreenObserver } from "./services/screenObserver";
@@ -23,6 +24,7 @@ const settings = useSettingsStore();
 const trace = useTraceStore();
 const confirmation = useConfirmationStore();
 const control = useControlStore();
+const serviceWarning = ref<{ service?: string; message: string } | null>(null);
 
 const client = new AgentClient({
   getServerAddress: () => settings.values.serverAddress,
@@ -33,9 +35,17 @@ session.bindClient(client);
 control.bindClient(client);
 const audioPlayer = new AudioPlayer();
 const voiceRecorder = new VoiceRecorder(client, () => runtime.ttsEnabled);
-const observer = new ScreenObserver(client, () =>
-  settings.values.observerMode === "terraria" ? "Terraria" : "General",
+const observer = new ScreenObserver(
+  client,
+  () => (settings.values.observerMode === "terraria" ? "Terraria" : "General"),
+  (source) => {
+    runtime.observerActive = !!source;
+    runtime.observerSource = source
+      ? `${source.kind === "window" ? "窗口" : "显示器"}：${source.name}`
+      : "";
+  },
 );
+const unsubscribeCapture = desktop.onCaptureRevoked(() => observer.stop());
 
 window.echoRuntime = { client, voiceRecorder, observer, audioPlayer };
 let visualExecutionHandoffActive = false;
@@ -49,10 +59,12 @@ async function restoreVisualExecutionHandoff(): Promise<void> {
 const unsubscribeAgent = client.subscribe((event) => {
   switch (event.type) {
     case "connected":
+      serviceWarning.value = null;
       runtime.setConnected(true);
       control.setConnected(true);
       break;
     case "disconnected":
+      observer.stop();
       runtime.setConnected(false);
       control.setConnected(false);
       confirmation.clear();
@@ -62,6 +74,7 @@ const unsubscribeAgent = client.subscribe((event) => {
       session.addUserInput(event.content);
       break;
     case "assistant_start":
+      audioPlayer.reset();
       void restoreVisualExecutionHandoff();
       session.startAssistant();
       break;
@@ -105,7 +118,21 @@ const unsubscribeAgent = client.subscribe((event) => {
       break;
     case "error":
       session.failAssistant(event.message);
+      if (confirmation.resolving) confirmation.clear();
+      control.finishAgentTurn();
       void restoreVisualExecutionHandoff();
+      break;
+    case "service_warning":
+      serviceWarning.value = { service: event.service, message: event.message };
+      session.add("system", event.message);
+      trace.add({
+        type: "trace_event",
+        event: "service_warning",
+        level: "warning",
+        message: event.message,
+        service: event.service,
+        error_type: event.errorType,
+      });
       break;
     case "diagnostic":
       if (event.message.includes("控制"))
@@ -123,6 +150,7 @@ const unsubscribeAgent = client.subscribe((event) => {
       );
       break;
     case "audio_stream":
+      if (serviceWarning.value?.service === "tts") serviceWarning.value = null;
       if (runtime.ttsEnabled)
         audioPlayer.enqueue(event.sequenceId, event.content);
       break;
@@ -149,21 +177,26 @@ async function resolveToolConfirmation(approved: boolean): Promise<void> {
 }
 
 const unsubscribeTraceReady = desktop.onTraceWindowReady(() => {
-  desktop.updateTraceWindow({ events: trace.events });
+  desktop.updateTraceWindow(trace.windowPayload());
 });
 const unsubscribeTraceClosed = desktop.onTraceWindowClosed(() => {
   trace.detached = false;
 });
-const unsubscribeTraceClear = desktop.onTraceWindowClearRequest(() =>
-  trace.clear(),
-);
+const unsubscribeTraceClear = desktop.onTraceWindowClearRequest(() => {
+  trace.clear();
+  desktop.updateTraceWindow(trace.windowPayload());
+});
 
 onMounted(() => void client.connect());
-const reconnect = () => void client.connect();
+const reconnect = () => {
+  observer.stop();
+  void client.connect();
+};
 window.addEventListener("echo-settings-saved", reconnect);
 onBeforeUnmount(() => {
   void restoreVisualExecutionHandoff();
   unsubscribeAgent();
+  unsubscribeCapture();
   unsubscribeTraceReady();
   unsubscribeTraceClosed();
   unsubscribeTraceClear();
@@ -175,12 +208,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main class="echo-shell" :class="`is-${runtime.mode}`">
+  <main
+    class="echo-shell"
+    :class="[`is-${runtime.mode}`, { 'is-observing': runtime.observerActive }]"
+  >
     <Transition name="shell-mode" mode="out-in">
       <DailyView v-if="runtime.mode === 'daily'" key="daily" />
       <WorkbenchView v-else key="workbench" />
     </Transition>
     <SettingsDialog />
+    <div v-if="serviceWarning" class="service-notice" role="status">
+      <span>{{ serviceWarning.message }}</span>
+      <button type="button" @click="serviceWarning = null">知道了</button>
+    </div>
+    <CaptureSourceDialog />
     <ControlLeaseDialog />
     <ToolConfirmationDialog @resolve="resolveToolConfirmation" />
   </main>

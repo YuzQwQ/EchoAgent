@@ -83,6 +83,16 @@ ECHO_BRIDGE_SERVER=https://echo.example.com npm run start:bridge
 
 ## Security Environment Variables
 
+### WebSocket credential handling
+
+When access or admin credentials are configured, the frontend sends them only in HTTP headers to `/auth/ws-ticket`, then connects with the returned short-lived ticket. Ticket failures do not fall back to long-lived URL credentials. A failed request marks the client disconnected, records a credential-free diagnostic, and retries after three seconds. Requests time out after ten seconds; disconnect or a newer connection attempt cancels the pending request.
+
+Without configured credentials, the existing credential-free connection remains available and the backend still controls whether it is authorized. Older servers without a working ticket endpoint must be updated for authenticated connections.
+
+Trace events are sanitized before previews and storage. Main-window rendering, clipboard export and detached-window snapshots use the sanitized events; snapshots are plain JSON data rather than Vue proxies. Redaction covers configured client credentials and recognizable credential fields/text/URL forms, with event, depth, entry and text limits. Arbitrary unknown secrets without a recognizable context are not guaranteed to be detected. Do not include credentials in diagnostic messages intentionally.
+
+The loopback Electron regression uses synthetic credentials and a protocol fixture; run `npm run test:credentials:electron` from `frontend/` after `npm run build:renderer`.
+
 - `ECHO_ACCESS_TOKEN`
   - Required for `ws/chat` and protected read endpoints when set.
 - `ECHO_WS_TICKET_TTL_SECONDS`
@@ -95,3 +105,17 @@ ECHO_BRIDGE_SERVER=https://echo.example.com npm run start:bridge
   - Makes `/health` public. Default is protected.
 - `ECHO_PUBLIC_UI=0`
   - Disables remote access to `/` and `/ui`. Recommended for Bridge-only deployments.
+
+## Runtime concurrency and retention
+
+Desktop observation now requires explicit window/display selection and has a persistent source indicator with revoke/change actions. Trace and motion windows have separate sandboxed preloads and sessions, and all business IPC validates window/frame/page identity and payload limits. See [desktop observation and window permissions](desktop-observation.md) for usage, media boundaries and controlled integration coverage.
+
+Synchronous chat, confirmation, image and observer work runs on worker threads. Requests sharing the main Agent execute serially; other connections can still receive validation/control responses and health checks remain responsive. Each connection accepts up to 16 queued inputs (overflow closes with code 1013); the worker output queue and TTS queue each hold up to 32 entries. Trace sends use the connection's serialized writer and wait for delivery from worker threads.
+
+Disconnect is monitored while generation is running. It cancels the connection's work cooperatively and removes its pending confirmation and tool discovery hints. Task cancellation uses the same checkpoints after provider calls, before tool dispatch and before assistant history commits. Already-running provider/tool calls cannot be forcibly interrupted; late results are discarded. A second main-chat request waits for the first, preserving the existing shared conversation model.
+
+Pending confirmations use monotonic expiry, at most one request per owner and 128 per Agent. Tool discovery retains at most 256 owners with a 30-minute idle monotonic TTL and the existing per-owner name limit. Reads and writes prune expired state; wall-clock UTC timestamps serve UI display and do not extend authorization.
+
+Rolling summary uses one worker per Agent. The active prefix remains available until a non-empty summary succeeds, then a validated snapshot updates summary and archive together under the memory lock. Clear/replacement invalidates stale work. Backend shutdown waits up to two seconds for summary completion, then prevents late commits and flushes completed memory.
+
+Run `.venv/Scripts/python.exe -m unittest discover -s tests -v` from the project root. Runtime protocol tests start only loopback HTTP/WS fixtures with gated fake model and TTS responses; they do not invoke external providers or desktop input.

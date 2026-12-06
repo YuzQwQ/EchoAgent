@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -12,7 +13,11 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_LOG_DIR = Path(r"D:\develop\ObsidianAgentVault\wiki\projects\Echo\dev-log")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+VAULT_CONFIG_FILE = PROJECT_ROOT / "config" / "vault.json"
+VAULT_CONFIG_MODULE = PROJECT_ROOT / "core" / "vault" / "config.py"
+DEV_LOG_SUBDIR = Path("wiki") / "projects" / "Echo" / "dev-log"
+FALLBACK_VAULT_ROOT = PROJECT_ROOT.parent / "EchoWarehouse"
 VERSION_MARKER = re.compile(
     r"<!--\s*ECHO_VERSION_COMPLETE:\s*(v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\s*-->",
     re.IGNORECASE,
@@ -23,6 +28,35 @@ SECRET_ASSIGNMENT = re.compile(
 )
 OPENAI_STYLE_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
 BEARER_TOKEN = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}")
+
+
+def _vault_root() -> Path | None:
+    """Resolve the Obsidian Vault root from the same config the Agent uses."""
+    try:
+        spec = importlib.util.spec_from_file_location("_echo_vault_config", VAULT_CONFIG_MODULE)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        # dataclasses resolve string annotations through sys.modules.
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        data = {}
+        if VAULT_CONFIG_FILE.exists():
+            loaded = json.loads(VAULT_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        raw_root = os.getenv("ECHO_VAULT_ROOT") or data.get("root") or "auto"
+        root, _ = module.resolve_vault_root(str(raw_root), config_path=VAULT_CONFIG_FILE)
+        return Path(root)
+    except Exception:
+        return None
+
+
+def _default_log_dir() -> Path:
+    configured = os.getenv("ECHO_DEV_LOG_DIR")
+    if configured:
+        return Path(configured).expanduser()
+    return (_vault_root() or FALLBACK_VAULT_ROOT) / DEV_LOG_SUBDIR
 
 
 def _run_git(cwd: Path, *args: str) -> str:
@@ -134,7 +168,7 @@ def process_event(payload: dict[str, Any], log_dir: Path | None = None, now: dat
         return {"continue": True}
 
     cwd = Path(str(payload.get("cwd") or os.getcwd())).resolve()
-    output_dir = (log_dir or Path(os.getenv("ECHO_DEV_LOG_DIR", str(DEFAULT_LOG_DIR)))).resolve()
+    output_dir = (log_dir or _default_log_dir()).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = now or datetime.now().astimezone()
     filename = f"{timestamp.strftime('%Y-%m-%d')}-Echo-{version}.md"

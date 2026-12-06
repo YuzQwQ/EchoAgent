@@ -23,6 +23,8 @@ class MemoryManager:
         self._flush_every = 5
         self._flush_interval = 2.0
         self._lock = threading.Lock()
+        self._summary_generation_lock = threading.Lock()
+        self._summary_epoch = 0
         self._migrate_legacy_history_if_needed()
         self._ensure_file_exists()
         atexit.register(self.flush)
@@ -108,6 +110,8 @@ class MemoryManager:
             data["behavior_fragments"] = []
         if "memory_layers" not in data:
             data["memory_layers"] = base["memory_layers"]
+        for name, default in base["memory_layers"].items():
+            data["memory_layers"].setdefault(name, default)
         if "memory_meta" not in data:
             data["memory_meta"] = base["memory_meta"]
         if "cooldown" not in data["memory_meta"]:
@@ -146,6 +150,7 @@ class MemoryManager:
         self._archive_and_reset(data)
 
     def _archive_and_reset(self, data: Dict[str, Any]):
+        self._summary_epoch += 1
         base, ext = os.path.splitext(self.file_path)
         suffix = ext if ext else ".json"
         timestamp = time.strftime("%Y%m%d-%H%M%S")
@@ -211,7 +216,8 @@ class MemoryManager:
     def save_data(self, data: Dict[str, Any], force: bool = False):
         """保存完整数据"""
         with self._lock:
-            self._cache_data = data
+            self._summary_epoch += 1
+            self._cache_data = copy.deepcopy(data)
             self._dirty = True
             self._write_counter += 1
             if force:
@@ -250,6 +256,7 @@ class MemoryManager:
     def update_summary(self, new_summary: str):
         """更新摘要"""
         def mutate(data):
+            self._summary_epoch += 1
             data["summary"] = new_summary
         self._mutate_data(mutate, force=True)
 
@@ -286,6 +293,16 @@ class MemoryManager:
             layer = data["memory_layers"]["L0_observe"]
             removed = layer[-count:] if len(layer) >= count else layer[:]
             data["memory_layers"]["L0_observe"] = layer[:-count] if len(layer) > count else []
+        self._mutate_data(mutate)
+        return removed
+
+    def pop_l0_head(self, count: int) -> List[Dict[str, Any]]:
+        """Move older observations out of L0 while keeping recent perception."""
+        removed = []
+        def mutate(data):
+            layer = data["memory_layers"]["L0_observe"]
+            removed.extend(layer[:max(0, count)])
+            del layer[:max(0, count)]
         self._mutate_data(mutate)
         return removed
 
@@ -337,6 +354,53 @@ class MemoryManager:
         data = self.load_data()
         return data["memory_meta"].get("cooldown", {"last_ref_id": "", "last_ref_turn": 0})
 
+    def summary_snapshot(self, count: int, max_messages: int):
+        """Select a prefix without removing it while the provider is running."""
+        with self._lock:
+            if self._cache_data is None:
+                self._cache_data = self._load_from_disk()
+            data = self._cache_data
+            if len(data['messages']) <= max_messages:
+                return None
+            return (self._summary_epoch, data.get('summary', ''),
+                    copy.deepcopy(data['messages'][:count]))
+
+    def commit_summary(self, snapshot, new_summary: str) -> bool:
+        if snapshot is None or not new_summary.strip():
+            return False
+        epoch, summary, prefix = snapshot
+        with self._lock:
+            data = self._cache_data
+            if (not data or epoch != self._summary_epoch
+                    or data.get('summary', '') != summary
+                    or data['messages'][:len(prefix)] != prefix):
+                return False
+            self._archive_prefix(data, len(prefix))
+            data['summary'] = new_summary.strip()
+            self._summary_epoch += 1
+            self._dirty = True
+            self._write_to_disk(data)
+            self._dirty = False
+            self._write_counter = 0
+            self._last_flush = time.time()
+            return True
+
+    def _archive_prefix(self, data, count):
+        removed = data['messages'][:count]
+        data['messages'] = data['messages'][count:]
+        maximum = config.HISTORY_ARCHIVE_MAX_MESSAGES
+        if maximum > 0:
+            archived_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            for message in removed:
+                data['archived_messages'].append({
+                    'id': f'hm_{uuid.uuid4().hex[:16]}',
+                    'role': str(message.get('role', '')),
+                    'content': str(message.get('content', '')),
+                    'archived_at': archived_at,
+                })
+            data['archived_messages'][:] = data['archived_messages'][-maximum:]
+        return removed
+
     def pop_oldest_messages(self, count: int = 1) -> List[Dict[str, str]]:
         """Archive and remove the oldest active messages for rolling summary."""
         removed = []
@@ -345,24 +409,8 @@ class MemoryManager:
             if len(data["messages"]) < count:
                 removed = []
                 return
-            removed = data["messages"][:count]
-            data["messages"] = data["messages"][count:]
-            maximum = config.HISTORY_ARCHIVE_MAX_MESSAGES
-            if maximum <= 0:
-                return
-            archived_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            archive = data["archived_messages"]
-            for message in removed:
-                archive.append(
-                    {
-                        "id": f"hm_{uuid.uuid4().hex[:16]}",
-                        "role": str(message.get("role", "")),
-                        "content": str(message.get("content", "")),
-                        "archived_at": archived_at,
-                    }
-                )
-            if len(archive) > maximum:
-                archive[:] = archive[-maximum:]
+            self._summary_epoch += 1
+            removed = self._archive_prefix(data, count)
         self._mutate_data(mutate, force=True)
         return removed
 
@@ -493,6 +541,8 @@ class InMemoryMemoryManager(MemoryManager):
         self._flush_every = 5
         self._flush_interval = 2.0
         self._lock = threading.Lock()
+        self._summary_generation_lock = threading.Lock()
+        self._summary_epoch = 0
 
     def _load_from_disk(self) -> Dict[str, Any]:
         return self._default_data()

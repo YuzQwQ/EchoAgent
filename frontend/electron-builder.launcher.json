@@ -32,6 +32,10 @@
       "to": "backend/requirements.txt"
     },
     {
+      "from": "../shared/observer-policy.json",
+      "to": "backend/shared/observer-policy.json"
+    },
+    {
       "from": "../core",
       "to": "backend/core",
       "filter": [

@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, Iterator, Sequence
 
-from core.vault.config import VaultConfig, load_vault_config
+from core.vault.config import VaultConfig, describe_vault_config, load_vault_config
 from core.vault.models import VaultContextDocument, VaultPage, VaultSearchResult
 
 
@@ -172,10 +172,21 @@ class VaultAdapter:
                 return match.group(2).strip() or fallback
         return fallback
 
+    def status(self) -> dict[str, object]:
+        """Report the resolved Vault root and the effective read boundary."""
+        return describe_vault_config(self.config)
+
     def get_context(self) -> dict[str, list[dict[str, object]]]:
         documents: list[dict[str, object]] = []
+        missing: list[dict[str, object]] = []
         for relative_path in self.config.context_files:
-            page = self.read_page(relative_path)
+            try:
+                page = self.read_page(relative_path)
+            except VaultError as error:
+                # A moved or freshly created Vault may not contain the optional
+                # context pages yet; report them instead of breaking context assembly.
+                missing.append({"path": relative_path, "reason": error.error_type})
+                continue
             documents.append(
                 VaultContextDocument(
                     path=page["path"],
@@ -184,7 +195,10 @@ class VaultAdapter:
                     total_chars=page["total_chars"],
                 ).to_dict()
             )
-        return {"documents": documents}
+        result: dict[str, list[dict[str, object]]] = {"documents": documents}
+        if missing:
+            result["missing"] = missing
+        return result
 
     def read_page(
         self,

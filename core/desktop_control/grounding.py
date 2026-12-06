@@ -8,6 +8,7 @@ from PIL import Image, ImageChops, ImageStat
 from pydantic import ValidationError
 
 from config import config
+from core.service_errors import retry_call, service_error
 from core.desktop_control.input import validate_action_burst
 from core.desktop_control.models import (
     ActionType,
@@ -288,7 +289,7 @@ class VisualGroundingService:
                 }
             )
         try:
-            response = vision.client.chat.completions.create(
+            response = retry_call('vision', lambda: vision.client.chat.completions.create(
                 model=vision.model,
                 messages=[
                     {"role": "system", "content": system},
@@ -296,11 +297,12 @@ class VisualGroundingService:
                 ],
                 max_tokens=800,
                 response_format={"type": "json_object"},
-            )
+            ))
             return response.choices[0].message.content
         except Exception as exc:
+            error = service_error('vision', exc)
             raise ControlValidationError(
-                "vision_request_failed", f"Visual grounding request failed: {exc}"
+                "vision_request_failed", error.message
             ) from exc
 
 

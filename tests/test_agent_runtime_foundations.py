@@ -19,12 +19,12 @@ from core.tools.system_tools import GetCurrentTimeTool, WriteTextFileTool
 
 
 EXPECTED_TOOL_SCHEMAS = [
-    ("VisionModule", ["action", "content"], ["action"]),
-    ("TTSModule", ["action", "content"], ["action"]),
-    ("MemorySystem", ["action", "content"], ["action"]),
-    ("SystemSelfAwareness", ["action", "content"], ["action"]),
-    ("ProjectHistory", ["action", "content"], ["action"]),
-    ("GetCurrentTime", ["action", "content"], ["action"]),
+    ("VisionModule", [], []),
+    ("TTSModule", [], []),
+    ("MemorySystem", [], []),
+    ("SystemSelfAwareness", [], []),
+    ("ProjectHistory", [], []),
+    ("GetCurrentTime", [], []),
     ("create_text_file", ["path"], ["path"]),
     ("write_text_file", ["path", "content"], ["path", "content"]),
     ("append_text_file", ["path", "content"], ["path", "content"]),
@@ -55,9 +55,9 @@ EXPECTED_TOOL_METADATA = {
     "SystemSelfAwareness": ("core", "low", ["read"], ["chat"], False),
     "ProjectHistory": ("core", "low", ["read"], ["chat"], False),
     "GetCurrentTime": ("core", "low", ["read"], ["background", "chat"], False),
-    "create_text_file": ("local-files", "medium", ["write"], ["chat"], False),
+    "create_text_file": ("local-files", "medium", ["write"], ["chat"], True),
     "write_text_file": ("local-files", "medium", ["write"], ["chat"], True),
-    "append_text_file": ("local-files", "medium", ["write"], ["chat"], False),
+    "append_text_file": ("local-files", "medium", ["write"], ["chat"], True),
     "read_text_file": ("local-files", "low", ["read"], ["background", "chat"], False),
     "copy_to_clipboard": (
         "clipboard",
@@ -342,6 +342,10 @@ class AgentRuntimeCharacterizationTests(unittest.TestCase):
 
             def execute(self, **kwargs):
                 raise RuntimeError("boom")
+
+            def to_dict(self):
+                return {"type": "function", "function": {
+                    "name": self.name, "parameters": {"type": "object", "properties": {}}}}
 
         agent = EchoAgent.__new__(EchoAgent)
         agent.tools = ToolRegistry()

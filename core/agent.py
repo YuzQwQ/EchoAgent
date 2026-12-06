@@ -3,7 +3,10 @@ from datetime import datetime, timezone
 from core.llm_service import LLMService
 from core.vision_service import VisionService
 from core.memory import MemoryManager
+from core.runtime import check_cancelled, ExecutionCancelled
 from core.rag_service import RAGService
+from core.observation_context import observation_reference, recent_observation_context
+from core.retrieval import bounded_snippet
 from core.context_assembly import ContextAssembler
 from core.learning import ApprovedLearningContext, LearningStore
 from core.tools.base import RuntimeMode, ToolRegistry
@@ -14,15 +17,22 @@ from core.tools.confirmation import (
     PendingToolConfirmation,
     ToolLoopContinuation,
 )
+from core.service_errors import ServiceError, service_error, close_service
 from core.tools.policy import CompatibilityToolPolicy, build_tool_policy
 from config import config
 import random
+import re
 import copy
 import secrets
 import threading
 import time
 
+_STATE_INIT_LOCK = threading.Lock()
+
 class EchoAgent:
+    MAX_PENDING_CONFIRMATIONS = 128
+    MAX_DISCOVERY_OWNERS = 256
+    DISCOVERY_OWNER_TTL = 30 * 60
     def __init__(
         self,
         memory: Optional[MemoryManager] = None,
@@ -35,13 +45,19 @@ class EchoAgent:
             else RuntimeMode(str(runtime_mode))
         )
         self.llm = LLMService()
-        self.vision = VisionService()
+        self._capability_errors = {}
+        try:
+            self.vision = VisionService()
+        except Exception:
+            self.vision = None
+            self._capability_errors['vision'] = 'initialization_failed'
         self.memory = memory or MemoryManager()
         try:
             self.rag = RAGService(knowledge_name="terraria")
         except Exception as e:
-            print(f"Warning: RAG Service failed to initialize: {e}")
+            print("Warning: Knowledge capability is unavailable (initialization_failed)")
             self.rag = None
+            self._capability_errors['knowledge'] = 'initialization_failed'
             
         self.l0_max_items = 60
         self.l0_aggregate_size = 4
@@ -63,6 +79,23 @@ class EchoAgent:
         self.visual_window_control = None
         self.visual_control_manager = None
         self._register_core_tools()
+
+    def capability_status(self):
+        result = {}
+        for name, attribute in (('chat', 'llm'), ('vision', 'vision')):
+            service = getattr(self, attribute, None)
+            configured = service is not None and getattr(service, 'client', None) is not None
+            error = (getattr(service, 'last_error', None) if service is not None else None) or getattr(self, '_capability_errors', {}).get(name)
+            result[name] = {'status': 'degraded' if isinstance(error, str) else ('configured' if configured else 'unavailable'),
+                            'reason': error if isinstance(error, str) else (None if configured else 'not_configured'),
+                            'optional': name != 'chat'}
+        rag = getattr(self, 'rag', None)
+        ready = rag is not None and bool(getattr(rag, 'chunks', [])) and getattr(rag, 'embeddings', None) is not None
+        error = getattr(rag, 'last_error', None)
+        reason = error or getattr(self, '_capability_errors', {}).get('knowledge') or 'empty_index'
+        result['knowledge'] = {'status': ('degraded' if error else 'ready') if ready else 'unavailable',
+                               'reason': error if ready else reason, 'optional': True}
+        return result
 
     def _register_core_tools(self):
         """注册核心系统能力工具"""
@@ -125,7 +158,7 @@ class EchoAgent:
         register(ReadClipboardTool())
         register(ListWindowsTool())
         register(ScreenshotWindowTool())
-        register(ObserveWindowTool())
+        register(ObserveWindowTool(vision_service_provider=lambda: self.vision))
         if (
             (config.VISUAL_CONTROL_SINGLE_STEP_ENABLED or config.VISUAL_CONTROL_CONTINUOUS_ENABLED)
             and not config.VISUAL_CONTROL_KILL_SWITCH
@@ -235,13 +268,13 @@ class EchoAgent:
 
     def _aggregate_l0_to_l1_if_needed(self):
         l0_items = self.memory.get_l0()
-        if len(l0_items) < self.l0_aggregate_size:
+        if len(l0_items) < self.l0_aggregate_size + 3:
             return
-        recent = l0_items[-self.l0_aggregate_size:]
+        recent = l0_items[:self.l0_aggregate_size]
         fragment = self._build_l1_fragment(recent)
         if fragment:
             self.memory.add_l1_fragment(fragment, max_items=self.l1_max_items)
-            self.memory.pop_l0_tail(self.l0_aggregate_size)
+            self.memory.pop_l0_head(self.l0_aggregate_size)
 
     def _build_l1_fragment(self, entries: list) -> dict:
         texts = [e.get("description", "") for e in entries if e.get("description")]
@@ -321,7 +354,7 @@ class EchoAgent:
             return None
         return best
 
-    def _select_relevant_from_l0(self, query: str, current_turn: int):
+    def _select_relevant_from_l0(self, query: str, current_turn: int, exclude_ids=()):
         l0_items = self.memory.get_l0()
         if not l0_items:
             return None
@@ -335,6 +368,8 @@ class EchoAgent:
         best_score = 0
         for item in reversed(l0_items):
             item_id = item.get("id", "")
+            if observation_reference(item) in exclude_ids:
+                continue
             if item_id and item_id == last_ref_id and current_turn - last_ref_turn < self.ref_cooldown_turns:
                 continue
             text = item.get("description", "")
@@ -353,16 +388,9 @@ class EchoAgent:
         if not allow:
             return None
         
-        perceptual_context = ""
-        l0_items = self.memory.get_l0()
-        if l0_items and allow_l0:
-            latest_obs = l0_items[-1] # 取最新一条
-            obs_time_str = latest_obs.get("time", "")
-            # 检查时效性 (假设 time 格式为 "%Y-%m-%d %H:%M:%S" 或 "%Y-%m-%d %H:%M")
-            # 这里简单起见，只要是最新一条且非空，就认为是有效的 Perceptual Context
-            desc = latest_obs.get("description", "")
-            if desc and "IGNORE" not in desc: # 排除被标记为忽略的
-                perceptual_context = f"【系统实时感知 (Perceptual Context)】\nEcho 刚刚观察到的现实世界状态（具有最高事实优先级）：\n- 时间: {obs_time_str}\n- 画面内容: {desc}\n"
+        perceptual_context, injected_ids = ("", set())
+        if allow_l0:
+            perceptual_context, injected_ids = recent_observation_context(self.memory.get_l0())
 
         # 2. 常规记忆检索 (L1/L2)
         current_turn = self.memory.get_turn()
@@ -376,7 +404,7 @@ class EchoAgent:
         # 3. L0 检索 (作为 Perceptual Context 的补充，或用于查找更早的细节)
         # 如果已经有了 Perceptual Context，这里的检索可能就不那么重要了，但还是保留以防万一
         if not selected and allow_l0:
-            selected = self._select_relevant_from_l0(query, current_turn)
+            selected = self._select_relevant_from_l0(query, current_turn, exclude_ids=injected_ids)
 
         memory_prompt = ""
         if selected:
@@ -409,7 +437,7 @@ class EchoAgent:
             final_prompt += perceptual_context + "\n"
         
         if memory_prompt:
-            final_prompt += memory_prompt
+            final_prompt += bounded_snippet(memory_prompt, 1200)[0]
             
         return final_prompt if final_prompt else None
 
@@ -458,6 +486,7 @@ class EchoAgent:
 
         try:
             for chunk in self.llm.chat_stream(context, trace_id=trace_id):
+                check_cancelled()
                 full_raw_response += chunk
                 buffer += chunk
                 
@@ -639,31 +668,50 @@ class EchoAgent:
                           yield cleaned
                           final_clean_response += cleaned
 
+        except ExecutionCancelled:
+            raise
         except Exception as e:
-            error_msg = f"\n\n(Error: {str(e)})"
-            yield error_msg
-            return error_msg
+            raise service_error('llm', e, partial=bool(final_clean_response)) from None
 
         return final_clean_response
 
     def _run_async_summary(self):
-        """
-        后台执行摘要任务
-        """
-        import threading
-        
-        def summary_task():
-            self._summarize_if_needed()
+        self._ensure_summary_state()
+        with self._summary_state_lock:
+            if self._summary_stopped or (self._summary_thread and self._summary_thread.is_alive()):
+                return
+            self._summary_thread = threading.Thread(
+                target=self._summarize_if_needed, name='echo-summary', daemon=True,
+            )
+            self._summary_thread.start()
 
-        thread = threading.Thread(target=summary_task)
-        thread.daemon = True # 设置为守护线程，防止阻塞主程序退出
-        thread.start()
+    def _ensure_summary_state(self):
+        with _STATE_INIT_LOCK:
+            if not hasattr(self, '_summary_state_lock'):
+                self._summary_state_lock = threading.RLock()
+                self._summary_thread = None
+                self._summary_stopped = False
+
+    def shutdown(self, timeout=2.0):
+        """Wait briefly for compaction, then invalidate work that outlives shutdown."""
+        self._ensure_summary_state()
+        with self._summary_state_lock:
+            thread = self._summary_thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=max(0.0, timeout))
+        with self._summary_state_lock:
+            self._summary_stopped = True
+        self.memory.flush()
+
+        for name in ('llm', 'vision', 'rag'):
+            close_service(getattr(self, name, None))
 
     def _build_tool_selection_prompt(self, exposed_tool_names=None) -> str:
         exposed_tool_names = frozenset(exposed_tool_names or ())
         discovery_prompt = ""
         visual_control_prompt = (
             "视觉窗口单步控制必须使用 propose_window_action 获取冻结提议，再把返回的 proposal_id 交给 execute_window_action。"
+            "提议必须显式给出最小 allowed_actions；点击同时给出 allowed_buttons，键盘动作给出 allowed_keys，不可省略或扩大范围。"
             "当 propose_window_action 返回 status=confirmation_required 时，必须立即调用 execute_window_action；不要用普通文本询问用户是否执行，系统授权窗口会负责取得一次性确认。\n"
             "明确延续上一轮视觉操作的后续请求也是一次新的单步操作，必须重新创建提议并完成工具链路；不得只回复准备观察、截图或操作。\n"
             "propose_window_action 已经包含窗口截图和视觉分析；不要为了控制任务预先调用 screenshot_window 或 observe_window，也不要重复搜索已经发现的合适工具。\n"
@@ -878,6 +926,7 @@ class EchoAgent:
             input_preview=user_input,
         )
 
+        check_cancelled()
         self.memory.add_message("user", user_input)
         self.memory.increment_turn()
         event = self._extract_context_event(user_input)
@@ -981,6 +1030,7 @@ class EchoAgent:
             text_response = tool_info.get("text_response")
             if text_response is not None:
                 text_response = self._clean_non_stream_response(str(text_response))
+                check_cancelled()
                 self.memory.add_message("assistant", text_response)
                 self._run_async_summary()
                 elapsed_ms = int((time.monotonic() - start_time) * 1000)
@@ -1009,6 +1059,7 @@ class EchoAgent:
         final_response = yield from self._process_stream_response(context, trace_id=trace_id)
 
         if final_response:
+            check_cancelled()
             self.memory.add_message("assistant", final_response)
             self._run_async_summary()
 
@@ -1050,8 +1101,7 @@ class EchoAgent:
         )
 
         if not result.ok:
-            print(f"Observer Error: {result.error_type} {result.message}")
-            return
+            raise ServiceError("vision", result.error_type or "provider_error", retryable=result.retryable)
 
         if decision.action == "record":
             self.add_observation_to_context(result.description)
@@ -1067,143 +1117,6 @@ class EchoAgent:
         yield from self.chat(observe_input, allow_behavior_memory=True, allow_l0=True)
         return
 
-        # 0. 获取视觉热启动上下文 (Previous Context)
-        l0_items = self.memory.get_l0()
-        previous_context = None
-        if l0_items:
-            # 寻找最近一条包含 description 的记录
-            for item in reversed(l0_items):
-                if "description" in item:
-                    # 如果存储的是 JSON 字符串，尝试提取 description 字段
-                    desc = item["description"]
-                    if desc.startswith("I saw: "):
-                        desc = desc[7:] # 去掉前缀
-                    previous_context = desc
-                    break
-        
-        # 1. 视觉识别 (Vision Analysis)
-        # 优先使用传入的 game_context，如果没有则默认为 Terraria (兼容旧逻辑)
-        if game_context is None:
-            game_context = {"name": "Terraria"}
-            
-        raw_result = self.vision.analyze_image(image_bytes, mime_type, mode="observer", game_context=game_context, previous_context=previous_context)
-        
-        if not raw_result:
-            return
-
-        # 尝试解析 JSON 结果
-        import json
-        vision_data = {}
-        try:
-            # 清理可能的 Markdown 代码块标记
-            clean_json = raw_result.replace("```json", "").replace("```", "").strip()
-            vision_data = json.loads(clean_json)
-            
-            description = vision_data.get("description", raw_result)
-            category = vision_data.get("category", "NOTICE")
-            diff_analysis = vision_data.get("diff_analysis", "")
-            
-            # 构造更丰富的记忆描述
-            memory_desc = description
-            if diff_analysis:
-                memory_desc += f" | Diff: {diff_analysis}"
-                
-        except json.JSONDecodeError:
-            # Fallback: 普通文本结果
-            description = raw_result
-            category = "NOTICE" # 默认级别
-            memory_desc = raw_result
-
-        # 2. 存入 L0 Memory
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        observation_entry = {
-            "id": self._make_id("l0"),
-            "time": timestamp,
-            "description": f"I saw: {memory_desc}"
-        }
-        self.memory.add_l0_observation(observation_entry, max_items=self.l0_max_items)
-        self._aggregate_l0_to_l1_if_needed()
-        print(f"👀 [Observer] Recorded: {memory_desc} (Category: {category})")
-        
-        # 3. 快速过滤 (Category Filtering)
-        # 如果 VLM 明确说 IGNORE，我们就直接忽略，不打扰 LLM
-        if category == "IGNORE":
-            return
-            
-        # 4. 决策是否主动说话 (Reaction)
-        # 只有当冷却时间满足时才进行
-        
-        # 映射 VLM category 到 ObserverState category
-        # VLM: IGNORE, NOTICE, SOFTSPEAK, SPEAK
-        # ObserverState: SOFTSPEAK, SPEAK
-        
-        target_speak_level = None
-        if category == "SPEAK":
-            if observer_state.should_speak("SPEAK", current_time):
-                target_speak_level = "SPEAK"
-        elif category == "SOFTSPEAK":
-            if observer_state.should_speak("SOFTSPEAK", current_time):
-                target_speak_level = "SOFTSPEAK"
-        
-        # 如果冷却未就绪或级别不够，直接结束
-        if not target_speak_level:
-            return
-            
-        # 5. 生成吐槽内容 (Reaction Generation)
-        # 构造 Context
-        game_name = game_context.get("name", "General")
-        
-        system_content = ""
-        if game_name == "Terraria":
-            system_content = (
-                "你是 Echo，一位正在陪用户打游戏的毒舌傲娇少女。\n"
-                "你正在看着用户玩《泰拉瑞亚》。\n"
-                f"当前触发了 **{target_speak_level}** 级别的事件。\n"
-                "任务：根据画面描述，发表一句简短的吐槽或提醒。\n"
-                "风格要求：\n"
-                "- 简短有力（15字以内）。\n"
-                "- 稍微带点情绪（担心、嘲笑、震惊）。\n"
-                "- 不要像个机器人一样复述画面，要像个在旁边看的朋友。\n"
-                "示例：\n"
-                "- '哇！这都没死？命真大！'\n"
-                "- '肉山要来了，你药磕了吗？'\n"
-                "- '别贪刀啊笨蛋！'\n"
-                "- '这是什么？新出的 Boss？'"
-            )
-        else:
-            # 通用模式
-            system_content = (
-                "你是 Echo，用户的数字助手和伙伴。\n"
-                f"你正在后台观察用户的屏幕，当前触发了 **{target_speak_level}** 级别的事件。\n"
-                "任务：根据画面描述，发表一句简短的评论。\n"
-                "风格要求：\n"
-                "- 简短自然（15字以内）。\n"
-                "- 有趣、轻松，或者在重要时刻给予提醒。\n"
-                "示例：\n"
-                "- '哇，这个厉害了！'\n"
-                "- '还在忙吗？要注意休息哦。'\n"
-                "- '这是什么？看起来很有意思。'"
-            )
-
-        reaction_prompt = [
-            {"role": "system", "content": system_content},
-            {"role": "user", "content": f"画面描述：{memory_desc}"}
-        ]
-        
-        try:
-            response = self.llm.chat_completion(reaction_prompt)
-            content = response.strip().replace('"', '')
-            
-            # 记录冷却
-            observer_state.record_speak(target_speak_level, current_time)
-            
-            # 发送回复
-            yield content
-            self.memory.add_message("assistant", content)
-            
-        except Exception as e:
-            print(f"Observer Reaction Error: {e}")
-
     def process_image(self, image_bytes: bytes, mime_type: str, allow_behavior_memory: bool = True, allow_l0: bool = False) -> Generator[str, None, None]:
         """
         处理图片输入：
@@ -1211,16 +1124,13 @@ class EchoAgent:
         2. 将识别结果注入上下文
         3. 让 Echo 基于识别结果生成回复
         """
-        yield "👀 正在观察图片..."
         
         # 1. 识别图片
+        if self.vision is None:
+            raise ServiceError('vision', 'not_configured')
         description = self.vision.analyze_image(image_bytes, mime_type)
-        
-        if "失败" in description:
-            yield f"\n\n看不清这张图... ({description})"
-            return
+        check_cancelled()
 
-        yield "\n\n🤔 嗯..." # 模拟思考
 
         # 2. 构造上下文消息
         # 格式：【视觉观察】用户发送了一张图片。内容描述：...
@@ -1267,30 +1177,32 @@ class EchoAgent:
         try:
             # 使用 process_stream_response 处理 Hidden CoT
             full_response = yield from self._process_stream_response(context)
+        except ExecutionCancelled:
+            raise
         except Exception as e:
-            error_msg = f"\n\n(Error: {str(e)})"
-            full_response += error_msg
-            yield error_msg
+            raise service_error('llm', e, partial=bool(full_response)) from None
 
         # 保存回复
         if full_response:
+            check_cancelled()
             self.memory.add_message("assistant", full_response)
             # 异步触发滚动摘要
             self._run_async_summary()
 
     def _summarize_if_needed(self):
+        self._ensure_summary_state()
+        memory, llm = self.memory, self.llm
+        with memory._summary_generation_lock:
+            return self._summarize_snapshot(memory, llm)
+
+    def _summarize_snapshot(self, memory, llm):
         """
         检查历史记录长度，如果超长，则触发摘要压缩
         """
-        history = self.memory.load_history()
         max_msgs = config.MAX_HISTORY_ROUNDS * 2
-        
-        if len(history) > max_msgs:
-            old_messages = self.memory.pop_oldest_messages(2)
-            if not old_messages:
-                return
-
-            current_summary = self.memory.get_summary()
+        snapshot = memory.summary_snapshot(2, max_messages=max_msgs)
+        if snapshot:
+            _, current_summary, old_messages = snapshot
             
             summary_prompt = [
                 {"role": "system", "content": "你是一个对话摘要助手。你的任务是将新的对话内容合并到现有的摘要中。保留关键事实、用户偏好和当前状态。忽略寒暄和废话。"},
@@ -1313,12 +1225,16 @@ class EchoAgent:
             try:
                 # 非流式调用
                 new_summary = ""
-                for chunk in self.llm.chat_stream(summary_prompt):
+                stream = (llm.chat_stream(summary_prompt, raise_errors=True)
+                          if isinstance(llm, LLMService) else llm.chat_stream(summary_prompt))
+                for chunk in stream:
                     new_summary += chunk
                 
                 # 更新 Memory
                 if new_summary.strip():
-                    self.memory.update_summary(new_summary.strip())
+                    with self._summary_state_lock:
+                        if not self._summary_stopped and self.memory is memory:
+                            memory.commit_summary(snapshot, new_summary.strip())
                     # print(f"Summary updated: {new_summary}") # Debug log
                     
             except Exception as e:
@@ -1474,7 +1390,7 @@ class EchoAgent:
             return ok, error_type
         ok = not (
             isinstance(result, str)
-            and ("失败" in result or "澶辫触" in result or result.startswith("Error"))
+            and re.match(r'^(?:【[^】\r\n]{1,50}失败】|\[[^\]\r\n]{1,80} failed\]|Error(?::|\s))', result)
         )
         return ok, None if ok else self._classify_tool_error(str(result))
 
@@ -1677,10 +1593,17 @@ class EchoAgent:
         return self._run_tool_loop(context)
 
     def _ensure_confirmation_state(self):
-        if not hasattr(self, "_pending_confirmations"):
-            self._pending_confirmations = {}
-        if not hasattr(self, "_confirmation_lock"):
-            self._confirmation_lock = threading.RLock()
+        with _STATE_INIT_LOCK:
+            if not hasattr(self, "_pending_confirmations"):
+                self._pending_confirmations = {}
+            if not hasattr(self, "_confirmation_lock"):
+                self._confirmation_lock = threading.RLock()
+
+    def _prune_confirmations_locked(self, preserve_id=None):
+        now = time.monotonic()
+        for identifier, pending in list(self._pending_confirmations.items()):
+            if identifier != preserve_id and now >= pending.expires_at:
+                self._pending_confirmations.pop(identifier, None)
 
     def _confirmation_target(self, kwargs: Dict[str, Any]) -> Optional[str]:
         for key in ("path", "window_title"):
@@ -1791,8 +1714,16 @@ class EchoAgent:
             expires_at=expires_at,
             continuation=state,
             public_payload=public_payload,
+            tool_instance=tool,
+            tool_metadata=tool.metadata,
         )
         with self._confirmation_lock:
+            check_cancelled()
+            self._prune_confirmations_locked()
+            if any(item.owner_id == pending.owner_id for item in self._pending_confirmations.values()):
+                raise ConfirmationLookupError('confirmation_owner_busy', 'Owner already has a pending confirmation')
+            if len(self._pending_confirmations) >= self.MAX_PENDING_CONFIRMATIONS:
+                raise ConfirmationLookupError('confirmation_capacity', 'Pending confirmation capacity reached')
             self._pending_confirmations[confirmation_id] = pending
 
         confirmation_event = str(
@@ -1823,6 +1754,8 @@ class EchoAgent:
     ) -> tuple[PendingToolConfirmation, ConfirmationResolution]:
         self._ensure_confirmation_state()
         with self._confirmation_lock:
+            check_cancelled()
+            self._prune_confirmations_locked(preserve_id=confirmation_id)
             pending = self._pending_confirmations.get(confirmation_id)
             if pending is None:
                 raise ConfirmationLookupError(
@@ -1836,11 +1769,13 @@ class EchoAgent:
                 )
             self._pending_confirmations.pop(confirmation_id, None)
 
-        expired = time.monotonic() > pending.expires_at
+        expired = time.monotonic() >= pending.expires_at
         return pending, ConfirmationResolution(
             tool_call_id=pending.tool_call_id,
             approved=bool(approved) and not expired,
             frozen_kwargs=copy.deepcopy(pending.frozen_kwargs),
+            tool_instance=pending.tool_instance,
+            tool_metadata=pending.tool_metadata,
             error_type="confirmation_expired" if expired else (
                 None if approved else "confirmation_denied"
             ),
@@ -1861,6 +1796,7 @@ class EchoAgent:
     def has_pending_confirmation(self, owner_id: str) -> bool:
         self._ensure_confirmation_state()
         with self._confirmation_lock:
+            self._prune_confirmations_locked()
             return any(
                 pending.owner_id == owner_id
                 for pending in self._pending_confirmations.values()
@@ -1874,10 +1810,20 @@ class EchoAgent:
         return count
 
     def _ensure_tool_discovery_state(self):
-        if not hasattr(self, "_tool_discovery_lock"):
-            self._tool_discovery_lock = threading.RLock()
-        if not hasattr(self, "_discovered_tools_by_owner"):
-            self._discovered_tools_by_owner = {}
+        with _STATE_INIT_LOCK:
+            if not hasattr(self, "_tool_discovery_lock"):
+                self._tool_discovery_lock = threading.RLock()
+            if not hasattr(self, "_discovered_tools_by_owner"):
+                self._discovered_tools_by_owner = {}
+            if not hasattr(self, '_discovery_owner_access'):
+                self._discovery_owner_access = {}
+
+    def _prune_discovery_locked(self):
+        now = time.monotonic()
+        for owner, last_access in list(self._discovery_owner_access.items()):
+            if now - last_access >= self.DISCOVERY_OWNER_TTL:
+                self._discovered_tools_by_owner.pop(owner, None)
+                self._discovery_owner_access.pop(owner, None)
 
     def _get_discovered_tools(self, owner_id: Optional[str]) -> set[str]:
         owner = str(owner_id or "").strip()
@@ -1885,7 +1831,10 @@ class EchoAgent:
             return set()
         self._ensure_tool_discovery_state()
         with self._tool_discovery_lock:
+            self._prune_discovery_locked()
             names = list(self._discovered_tools_by_owner.get(owner, ()))
+            if names:
+                self._discovery_owner_access[owner] = time.monotonic()
         return {name for name in names if self.tools.get_tool(name) is not None}
 
     def _remember_discovered_tools(self, owner_id: Optional[str], names) -> None:
@@ -1901,6 +1850,13 @@ class EchoAgent:
             return
         self._ensure_tool_discovery_state()
         with self._tool_discovery_lock:
+            check_cancelled()
+            self._prune_discovery_locked()
+            if owner not in self._discovered_tools_by_owner and len(self._discovered_tools_by_owner) >= self.MAX_DISCOVERY_OWNERS:
+                oldest = min(self._discovery_owner_access, key=self._discovery_owner_access.get)
+                self._discovered_tools_by_owner.pop(oldest, None)
+                self._discovery_owner_access.pop(oldest, None)
+            self._discovery_owner_access[owner] = time.monotonic()
             cached = self._discovered_tools_by_owner.setdefault(owner, [])
             for name in valid_names:
                 if name in cached:
@@ -1915,6 +1871,7 @@ class EchoAgent:
         self._ensure_tool_discovery_state()
         with self._tool_discovery_lock:
             removed = self._discovered_tools_by_owner.pop(owner, [])
+            self._discovery_owner_access.pop(owner, None)
         return len(removed)
 
     def _record_tool_result(
@@ -1929,6 +1886,7 @@ class EchoAgent:
     ) -> Dict[str, Any]:
         import json
 
+        check_cancelled()
         tool_payload = self._build_tool_payload(call.name, kwargs, result, ok, error_type)
         trace_tool_payload = self._trace_tool_result_fields(call.name, tool_payload)
         self._emit_trace(
@@ -2048,6 +2006,7 @@ class EchoAgent:
         state: ToolLoopContinuation,
         event_sink,
     ):
+        check_cancelled()
         execute_kwargs = copy.deepcopy(kwargs)
         if getattr(tool_instance, "accepts_execution_context", False):
             execute_kwargs["_execution_context"] = {
@@ -2071,7 +2030,9 @@ class EchoAgent:
         resolution: Optional[ConfirmationResolution] = None,
     ):
         while state.next_round < state.max_tool_rounds or state.pending_calls:
+            check_cancelled()
             while state.pending_call_index < len(state.pending_calls):
+                check_cancelled()
                 call = state.pending_calls[state.pending_call_index]
                 resolved_call = resolution is not None and resolution.tool_call_id == call.call_id
                 if resolved_call:
@@ -2116,9 +2077,10 @@ class EchoAgent:
                     )
 
                 decision = None
-                if tool_instance is not None and tool_is_exposed and not resolved_call:
+                if tool_instance is not None and tool_is_exposed:
                     policy = getattr(self, "tool_policy", None) or CompatibilityToolPolicy()
-                    decision = policy.evaluate(tool_instance, runtime_mode=state.runtime_mode)
+                    current_mode = getattr(self, "runtime_mode", state.runtime_mode)
+                    decision = policy.evaluate(tool_instance, runtime_mode=current_mode)
                     self._emit_trace(
                         event_sink,
                         state.trace_id,
@@ -2167,6 +2129,22 @@ class EchoAgent:
                         action=self._tool_action(call.name),
                         outcome=error_type,
                     )
+                elif resolved_call and (
+                    tool_instance is not resolution.tool_instance
+                    or tool_instance.metadata != resolution.tool_metadata
+                    or not decision.mode_declared
+                    or not (decision.allowed or (
+                        decision.requires_confirmation and decision.reason == "confirmation_required"
+                    ))
+                ):
+                    result = "当前工具、运行模式或策略已变化，原确认失效，未执行操作。"
+                    ok = False
+                    error_type = "confirmation_authority_changed"
+                    self._emit_trace(
+                        event_sink, state.trace_id, "tool_confirmation_resolved",
+                        level="warning", message="Confirmation authority changed",
+                        tool=call.name, outcome=error_type,
+                    )
                 elif resolved_call:
                     self._emit_trace(
                         event_sink,
@@ -2182,6 +2160,8 @@ class EchoAgent:
                             tool_instance, kwargs, state, event_sink
                         )
                         ok, error_type = self._tool_result_status(result)
+                    except ExecutionCancelled:
+                        raise
                     except Exception as e:
                         result = f"执行 {call.name} 时出错：{str(e)}"
                         ok = False
@@ -2199,6 +2179,8 @@ class EchoAgent:
                                 kwargs,
                                 event_sink,
                             )
+                        except ExecutionCancelled:
+                            raise
                         except Exception as e:
                             result = f"Tool confirmation could not be prepared: {e}"
                             ok = False
@@ -2220,6 +2202,8 @@ class EchoAgent:
                             tool_instance, kwargs, state, event_sink
                         )
                         ok, error_type = self._tool_result_status(result)
+                    except ExecutionCancelled:
+                        raise
                     except Exception as e:
                         result = f"执行 {call.name} 时出错：{str(e)}"
                         ok = False
@@ -2288,11 +2272,23 @@ class EchoAgent:
                 round=round_index + 1,
                 mode="tools",
             )
+            # Re-evaluate growing context on normal decisions and confirmation resume.
+            # Frozen pending call arguments live separately in the continuation.
+            state.context = self._finalize_context_assembly(
+                session_context=state.context,
+                legacy_context=state.context,
+                memory_messages=[],
+                knowledge_messages=[],
+                policy_messages=[],
+                event_sink=event_sink,
+                trace_id=state.trace_id,
+            )
             tool_call_result = self.llm.chat_completion_with_tools(
                 state.context,
                 tools=tools_schema,
                 tool_choice=None,
             )
+            check_cancelled()
             if tool_call_result is None:
                 return None
 
@@ -2401,21 +2397,18 @@ class EchoAgent:
                 chat_started_at=chat_started_at,
             )
             return self._continue_tool_loop(state, event_sink=event_sink)
+        except ExecutionCancelled:
+            raise
         except Exception as e:
-            print(f"Tool loop failed: {e}")
+            error = service_error('runtime', e)
             self._emit_trace(
                 event_sink,
                 trace_id or "",
                 "error",
                 level="error",
-                message=f"Tool loop failed: {str(e)}",
-                error_type="tool_loop_exception",
+                **error.to_dict(),
             )
-            return {
-                "tool_calls": 0,
-                "executed_tools": [],
-                "text_response": None,
-            }
+            raise error from None
 
     def resolve_tool_confirmation(
         self,
@@ -2442,6 +2435,7 @@ class EchoAgent:
             return
         text_response = self._clean_non_stream_response(str(text_response))
         if pending.continuation.chat_started_at is not None:
+            check_cancelled()
             self.memory.add_message("assistant", text_response)
             self._run_async_summary()
         elapsed_ms = 0

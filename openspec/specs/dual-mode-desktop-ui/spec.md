@@ -1,7 +1,7 @@
 # dual-mode-desktop-ui Specification
 
 ## Purpose
-TBD - created by archiving change rebuild-dual-mode-frontend. Update Purpose after archive.
+Define one shared desktop session across daily and workbench modes, including streaming, Electron window behavior, control review and task interaction.
 ## Requirements
 ### Requirement: Daily and workbench modes share one live session
 Echo Desktop SHALL use one Renderer application, one AgentClient connection and one runtime message collection for daily and workbench modes. Switching modes MUST NOT reload the page, reconnect solely because of the mode change, or discard the current conversation.

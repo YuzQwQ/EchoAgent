@@ -1,7 +1,7 @@
 # vault-knowledge-access Specification
 
 ## Purpose
-TBD - created by archiving change add-readonly-vault-access. Update Purpose after archive.
+Define bounded read-only access to explicitly configured Vault paths, with workspace isolation, safe Markdown search and source-aware retrieval.
 ## Requirements
 ### Requirement: Vault configuration defines an explicit read boundary
 系统 MUST 从配置中获取 Vault 根目录、允许目录、允许根文件、拒绝目录、上下文文件和结果限制，并 SHALL 默认只开放 `wiki`、`plans`、`reviews`、`ideas` 及根文件 `index.md`。
@@ -96,4 +96,23 @@ Echo SHALL 注册 canonical 工具 `search_vault` 和 `read_vault_page`，并 SH
 #### Scenario: Ordinary chat does not preload Vault context
 - **WHEN** 用户进行不需要 Vault 的普通聊天
 - **THEN** Agent 不自动调用 `get_context()` 或将 Vault 页面加入消息上下文
+
+### Requirement: Vault directory follows the workspace
+系统 SHALL 允许 Vault 根目录使用相对项目根的路径、环境变量、环境变量占位符或 `auto` 自动探测，并 SHALL 在显式开启 `auto_discover` 时从当前库结构重建授权清单；MUST 继续应用 `denied` 名单、隐藏目录与符号链接排除，且 MUST 不因进程 cwd 变化而静默切换到另一个库。
+
+#### Scenario: Workspace is moved to another machine
+- **WHEN** 配置为 `../EchoWarehouse` 且整个工作区被移动到另一台主机或盘符
+- **THEN** 系统解析到新位置下的同名库，无需修改机器专属的绝对路径
+
+#### Scenario: Vault root is missing
+- **WHEN** 配置的库目录不存在且工作区附近没有同名候选
+- **THEN** 系统返回明确的 `VaultRootError` 并提示设置环境变量或运行适配脚本，不回退到任意其它库
+
+#### Scenario: New folder appears with auto discovery enabled
+- **WHEN** `auto_discover=true` 且库中新增包含 Markdown 的顶层目录
+- **THEN** 配置重载后该目录进入可读清单；隐藏目录、`denied` 名单中的目录与符号链接仍被排除
+
+#### Scenario: Context page is absent
+- **WHEN** 配置中的上下文页面在新库中不存在
+- **THEN** `get_context()` 返回 `missing` 说明原因，且不因该文件缺失而中断
 

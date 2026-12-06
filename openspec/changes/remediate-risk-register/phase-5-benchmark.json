@@ -1,0 +1,103 @@
+{
+  "fixture": "synthetic-context-recall-v1",
+  "temporal": [
+    {
+      "recent_count": 1,
+      "evidence_hits": 1,
+      "questions": 6,
+      "prompt_chars": 88,
+      "covered": [
+        "最新窗口"
+      ]
+    },
+    {
+      "recent_count": 2,
+      "evidence_hits": 3,
+      "questions": 6,
+      "prompt_chars": 122,
+      "covered": [
+        "最新窗口",
+        "上一个窗口",
+        "测试后打开什么"
+      ]
+    },
+    {
+      "recent_count": 3,
+      "evidence_hits": 6,
+      "questions": 6,
+      "prompt_chars": 162,
+      "covered": [
+        "最新窗口",
+        "上一个窗口",
+        "之前修改的文件",
+        "从编辑到查阅的顺序",
+        "测试后打开什么",
+        "最初与最终场景"
+      ]
+    }
+  ],
+  "history": {
+    "hits_at_3": 4,
+    "queries": 8,
+    "rows": [
+      {
+        "query": "Aurora",
+        "kind": "lexical",
+        "hit_at_3": true,
+        "result_count": 1
+      },
+      {
+        "query": "Friday",
+        "kind": "lexical",
+        "hit_at_3": true,
+        "result_count": 1
+      },
+      {
+        "query": "乌龙茶",
+        "kind": "lexical",
+        "hit_at_3": true,
+        "result_count": 1
+      },
+      {
+        "query": "Redis",
+        "kind": "lexical",
+        "hit_at_3": true,
+        "result_count": 1
+      },
+      {
+        "query": "preproduction environment",
+        "kind": "paraphrase",
+        "hit_at_3": false,
+        "result_count": 0
+      },
+      {
+        "query": "When do we gather?",
+        "kind": "paraphrase",
+        "hit_at_3": false,
+        "result_count": 0
+      },
+      {
+        "query": "tea preference",
+        "kind": "paraphrase",
+        "hit_at_3": false,
+        "result_count": 0
+      },
+      {
+        "query": "内存数据库故障",
+        "kind": "paraphrase",
+        "hit_at_3": false,
+        "result_count": 0
+      }
+    ],
+    "elapsed_ms": 0.941,
+    "network_requests": 0,
+    "uploaded_history_chars": 0,
+    "fixture_history_chars": 84
+  },
+  "decision": "Keep local lexical recall; hybrid embedding requires an opt-in evaluation.",
+  "limitations": [
+    "Evidence presence is not model answer accuracy.",
+    "No embedding provider quality or currency cost was measured.",
+    "Observation text beyond truncation or outside the window is unavailable."
+  ]
+}

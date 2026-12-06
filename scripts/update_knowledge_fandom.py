@@ -129,7 +129,7 @@ def main():
         return
 
     # 保存
-    raw_data_path = "data/knowledge_base/terraria/raw_data.json"
+    raw_data_path = os.path.join(RAGService(knowledge_name="terraria").base_dir, "raw_data.json")
     os.makedirs(os.path.dirname(raw_data_path), exist_ok=True)
     
     with open(raw_data_path, 'w', encoding='utf-8') as f:
@@ -138,11 +138,10 @@ def main():
 
     # 重建索引
     print("\nRebuilding RAG Index...")
-    index_path = "data/knowledge_base/terraria/knowledge_index.pkl"
-    if os.path.exists(index_path):
-        os.remove(index_path)
-        
     rag = RAGService(knowledge_name="terraria")
+    if not rag.build_index():
+        print("Index rebuild failed; previous index retained.")
+        return
     
     print("\n=== Update Complete! ===")
     

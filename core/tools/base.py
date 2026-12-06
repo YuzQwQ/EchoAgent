@@ -1,9 +1,12 @@
 from abc import ABC, abstractmethod
+import inspect
+import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional
 
 from config import config
+from core.runtime_mode import RuntimeMode
 from core.retrieval import clamp_limit, lexical_score, normalize_query
 
 
@@ -29,12 +32,6 @@ class AccessCategory(str, Enum):
     WRITE = "write"
     EXTERNAL = "external"
     CONTROL = "control"
-
-
-class RuntimeMode(str, Enum):
-    CHAT = "chat"
-    OBSERVER = "observer"
-    BACKGROUND = "background"
 
 
 @dataclass(frozen=True)
@@ -106,7 +103,14 @@ class BaseTool(ABC):
         pass
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert the tool to an OpenAI function schema."""
+        """Every concrete tool must declare its actual model input contract."""
+        raise NotImplementedError(f"Tool {self.name!r} must declare a schema")
+
+
+class NoArgumentTool(BaseTool):
+    """Explicit schema for passive/status tools, preserving legacy executors."""
+
+    def to_dict(self) -> Dict[str, Any]:
         return {
             "type": "function",
             "function": {
@@ -114,14 +118,9 @@ class BaseTool(ABC):
                 "description": self.description,
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "action": {"type": "string", "description": "Specific action to perform"},
-                        "content": {
-                            "type": "string",
-                            "description": "Content for the action (e.g. text to write)",
-                        },
-                    },
-                    "required": ["action"],
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": False,
                 },
             },
         }
@@ -131,13 +130,51 @@ class ToolRegistry:
     def __init__(self):
         self._tools: Dict[str, BaseTool] = {}
 
-    def register(self, tool: BaseTool):
+    def register(self, tool: BaseTool, *, replace: bool = False):
         if not isinstance(tool, BaseTool):
             raise TypeError("ToolRegistry only accepts BaseTool instances")
         if not isinstance(tool.metadata, ToolMetadata):
             raise TypeError(f"Tool {tool.name!r} requires complete ToolMetadata")
+        if not isinstance(tool.name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tool.name):
+            raise ValueError("Tool name must be a valid canonical function name")
+        if not isinstance(replace, bool):
+            raise TypeError("replace must be a bool")
+        if tool.name in self._tools and not replace:
+            raise ValueError(f"Tool {tool.name!r} is already registered; replacement must be explicit")
+        self._validate_schema(tool)
         self._tools[tool.name] = tool
         print(f"Tool Registered: {tool.name}")
+
+    @staticmethod
+    def _validate_schema(tool: BaseTool):
+        schema = tool.to_dict()
+        if not isinstance(schema, dict) or schema.get("type") != "function":
+            raise ValueError(f"Tool {tool.name!r} must expose a function schema")
+        function = schema.get("function")
+        if not isinstance(function, dict) or function.get("name") != tool.name:
+            raise ValueError(f"Tool {tool.name!r} schema name differs from its canonical name")
+        parameters = function.get("parameters")
+        if not isinstance(parameters, dict) or parameters.get("type") != "object":
+            raise ValueError(f"Tool {tool.name!r} must declare object parameters")
+        properties = parameters.get("properties")
+        required = parameters.get("required", [])
+        if (not isinstance(properties, dict) or not isinstance(required, list)
+                or any(not isinstance(k, str) or k.startswith('_') for k in properties)
+                or any(not isinstance(k, str) for k in required)
+                or len(set(required)) != len(required) or not set(required).issubset(properties)):
+            raise ValueError(f"Tool {tool.name!r} has invalid parameter declarations")
+        signature = inspect.signature(tool.execute)
+        accepts_extra = any(p.kind == p.VAR_KEYWORD for p in signature.parameters.values())
+        named = {name for name, p in signature.parameters.items()
+                 if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+        if not accepts_extra and not set(properties).issubset(named):
+            raise ValueError(f"Tool {tool.name!r} schema contains unsupported executor parameters")
+        for name, parameter in signature.parameters.items():
+            if parameter.kind == parameter.POSITIONAL_ONLY:
+                raise ValueError(f"Tool {tool.name!r} cannot require positional-only arguments")
+            if (parameter.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
+                    and parameter.default is parameter.empty and name not in required):
+                raise ValueError(f"Tool {tool.name!r} schema omits a required executor parameter")
 
     def get_tool(self, name: str) -> Optional[BaseTool]:
         return self._tools.get(name)

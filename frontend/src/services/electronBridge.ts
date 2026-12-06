@@ -4,6 +4,18 @@ export interface TraceWindowPayload {
   events: unknown[];
 }
 
+export interface CaptureSource {
+  id: string;
+  name: string;
+  kind: "window" | "screen";
+}
+
+export interface EchoTraceApi {
+  onTraceEvents(listener: (payload: TraceWindowPayload) => void): () => void;
+  ready(): void;
+  requestTraceClear(): void;
+}
+
 export interface EchoDesktopApi {
   isElectron: boolean;
   setShellMode(mode: ShellMode): Promise<boolean>;
@@ -13,24 +25,20 @@ export interface EchoDesktopApi {
   openTraceWindow(): Promise<boolean>;
   updateTraceWindow(payload: TraceWindowPayload): void;
   closeApp(): void;
-  getScreenSourceId(): Promise<string | null>;
-  openMotionWindow(motions: unknown[]): void;
+  listCaptureSources(): Promise<CaptureSource[]>;
+  selectCaptureSource(id: string): Promise<CaptureSource | null>;
+  revokeCaptureSource(): Promise<boolean>;
+  onCaptureRevoked(listener: () => void): () => void;
+  openMotionWindow(motions: Record<string, unknown[]>): void;
   onGlobalMouseMove(
     listener: (point: Record<string, number>) => void,
   ): () => void;
   onTraceWindowReady(listener: () => void): () => void;
   onTraceWindowClosed(listener: () => void): () => void;
   onTraceWindowClearRequest(listener: () => void): () => void;
-  onTraceEvents(listener: (payload: TraceWindowPayload) => void): () => void;
-  traceWindowReady(): void;
-  requestTraceClear(): void;
-  onInitMotions(
-    listener: (motions: Record<string, unknown[]>) => void,
-  ): () => void;
   onPlayMotion(
     listener: (motion: { group: string; index: number; name?: string }) => void,
   ): () => void;
-  triggerMotion(motion: { group: string; index: number; name?: string }): void;
 }
 
 const browserFallback: EchoDesktopApi = {
@@ -54,8 +62,17 @@ const browserFallback: EchoDesktopApi = {
   closeApp() {
     window.close();
   },
-  async getScreenSourceId() {
+  async listCaptureSources() {
+    return [];
+  },
+  async selectCaptureSource() {
     return null;
+  },
+  async revokeCaptureSource() {
+    return true;
+  },
+  onCaptureRevoked() {
+    return () => {};
   },
   openMotionWindow() {},
   onGlobalMouseMove() {
@@ -70,18 +87,9 @@ const browserFallback: EchoDesktopApi = {
   onTraceWindowClearRequest() {
     return () => {};
   },
-  onTraceEvents() {
-    return () => {};
-  },
-  traceWindowReady() {},
-  requestTraceClear() {},
-  onInitMotions() {
-    return () => {};
-  },
   onPlayMotion() {
     return () => {};
   },
-  triggerMotion() {},
 };
 
 export const desktop = window.echoDesktop || browserFallback;

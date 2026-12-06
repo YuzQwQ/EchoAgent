@@ -1,7 +1,7 @@
 # typed-frontend-runtime Specification
 
 ## Purpose
-TBD - created by archiving change rebuild-dual-mode-frontend. Update Purpose after archive.
+Define typed protocol handling, shared runtime stores, bounded diagnostics and compatible model and tool response handling across desktop surfaces.
 ## Requirements
 ### Requirement: Agent protocol handling is typed and centralized
 The Renderer SHALL parse all WebSocket payloads through one AgentClient with explicit TypeScript event types. UI components and stores MUST NOT parse raw socket messages or hold separate WebSocket connections.

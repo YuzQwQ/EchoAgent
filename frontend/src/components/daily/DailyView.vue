@@ -200,17 +200,10 @@ async function stopRecording(): Promise<void> {
 async function toggleObserver(): Promise<void> {
   if (runtime.observerActive) {
     window.echoRuntime.observer.stop();
-    runtime.observerActive = false;
     runtime.notice = "观察模式已关闭";
     return;
   }
-  try {
-    await window.echoRuntime.observer.start();
-    runtime.observerActive = true;
-    runtime.notice = "Echo 正在观察屏幕变化";
-  } catch (cause) {
-    runtime.notice = cause instanceof Error ? cause.message : String(cause);
-  }
+  window.dispatchEvent(new Event("echo-select-capture-source"));
 }
 </script>
 

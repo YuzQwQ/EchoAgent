@@ -4,8 +4,8 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 
-# 加载 .env 文件
-load_dotenv(override=True)
+# Project-local defaults; explicit launcher/deployment values stay authoritative.
+load_dotenv(dotenv_path=os.path.join(PROJECT_ROOT, ".env"), override=False)
 
 RUNTIME_CONFIG_FILE = os.path.abspath(
     os.getenv("ECHO_RUNTIME_CONFIG_FILE", os.path.join(PROJECT_ROOT, ".echo_runtime_config.json"))

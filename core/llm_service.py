@@ -1,125 +1,99 @@
-from openai import OpenAI, APIError
+from openai import OpenAI
 from typing import Generator, List, Dict, Any, Optional
 from config import config
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from core.runtime import ExecutionCancelled, check_cancelled
+from core.service_errors import ServiceError, retry_call, service_error
+import time
 
-try:
-    from openai import RateLimitError, APIConnectionError, APITimeoutError, AuthenticationError, BadRequestError
-except Exception:
-    RateLimitError = APIConnectionError = APITimeoutError = AuthenticationError = BadRequestError = APIError
 
 class LLMService:
     def __init__(self):
         self.client = None
         if config.LLM_API_KEY:
-            self.client = OpenAI(
-                api_key=config.LLM_API_KEY,
-                base_url=config.LLM_BASE_URL,
-                timeout=config.LLM_TIMEOUT_SECONDS
-            )
+            self.client = OpenAI(api_key=config.LLM_API_KEY, base_url=config.LLM_BASE_URL,
+                                 timeout=config.LLM_TIMEOUT_SECONDS, max_retries=0)
         self.model = config.LLM_MODEL
+        self.last_error = None
 
-    def _fallback_message(self, err: Exception) -> str:
-        if isinstance(err, AuthenticationError):
-            return "⚠️ 模型鉴权失败，请检查 API Key。"
-        if isinstance(err, RateLimitError):
-            return "⚠️ 模型请求过于频繁，请稍后再试。"
-        if isinstance(err, (APITimeoutError, TimeoutError)):
-            return "⚠️ 模型请求超时，请稍后再试。"
-        if isinstance(err, (APIConnectionError, ConnectionError)):
-            return "⚠️ 模型服务连接失败，请检查网络。"
-        if isinstance(err, BadRequestError):
-            return "⚠️ 模型请求参数错误，请检查配置。"
-        if isinstance(err, APIError):
-            return "⚠️ 模型服务异常，请稍后重试。"
-        return "⚠️ 模型调用失败，请稍后重试。"
-
-    def _log_error(self, err: Exception):
-        print(f"LLM Error: {type(err).__name__}: {err}")
-
-    def chat_completion_with_tools(
-        self,
-        messages: List[Dict[str, str]],
-        tools: Optional[List[Dict[str, Any]]] = None,
-        tool_choice: Optional[str] = None
-    ) -> Any:
-        """
-        非流式调用，支持 Function Calling
-        """
-        if not self.client:
-            return None
+    def _call(self, request):
         try:
+            result = retry_call('llm', request)
+        except ServiceError as error:
+            self.last_error = error.error_type
+            raise
+        self.last_error = None
+        return result
+
+    def _require_client(self):
+        if self.client is None:
+            raise ServiceError('llm', 'not_configured')
+
+    def chat_completion_with_tools(self, messages, tools=None, tool_choice=None):
+        self._require_client()
+        def request():
             response = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                tools=tools if tools else None,
-                tool_choice=tool_choice if tool_choice else None,
-                stream=False
-            )
-            return response.choices[0].message
-        except Exception as e:
-            self._log_error(e)
-            return None
+                model=self.model, messages=messages, tools=tools or None,
+                tool_choice=tool_choice or None, stream=False)
+            if not response.choices or response.choices[0].message is None:
+                raise ServiceError('llm', 'invalid_response')
+            message = response.choices[0].message
+            if not getattr(message, 'tool_calls', None) and not (isinstance(message.content, str) and message.content.strip()):
+                raise ServiceError('llm', 'invalid_response')
+            return message
+        return self._call(request)
 
     def chat_completion(self, messages: List[Dict[str, str]]) -> str:
-        """
-        非流式调用 LLM 生成回复
-        """
-        if not config.LLM_API_KEY:
-             return "⚠️ 请在 .env 文件中配置 LLM_API_KEY"
-        try:
-            return self._chat_completion_request(messages)
-        except Exception as e:
-            self._log_error(e)
-            return self._fallback_message(e)
+        self._require_client()
+        return self._chat_completion_request(messages)
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=4, max=10),
-        retry=retry_if_exception_type((APIError, ConnectionError, APITimeoutError, TimeoutError)),
-        reraise=True
-    )
-    def _chat_completion_request(self, messages: List[Dict[str, str]]) -> str:
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            stream=False
-        )
-        return response.choices[0].message.content or ""
-
-    def chat_stream(self, messages: List[Dict[str, str]], trace_id: Optional[str] = None) -> Generator[str, None, None]:
-        """
-        流式调用 LLM 生成回复
-        
-        Args:
-            messages: 包含上下文的消息列表 [{"role": "user", "content": "..."}]
-            
-        Yields:
-            生成的文本片段
-        """
-        if not config.LLM_API_KEY:
-             yield "⚠️ 请在 .env 文件中配置 LLM_API_KEY"
-             return
-        try:
-            import time
-            start = time.monotonic()
-            if trace_id:
-                print(f"[trace:{trace_id}] llm_stream_start model={self.model} messages={len(messages)}")
+    def _chat_completion_request(self, messages):
+        def request():
             response = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                stream=True
-            )
+                model=self.model, messages=messages, stream=False)
+            if not response.choices or not isinstance(response.choices[0].message.content, str):
+                raise ServiceError('llm', 'invalid_response')
+            return response.choices[0].message.content
+        return self._call(request)
 
-            for chunk in response:
-                if chunk.choices[0].delta.content is not None:
-                    yield chunk.choices[0].delta.content
-            if trace_id:
-                elapsed_ms = int((time.monotonic() - start) * 1000)
-                print(f"[trace:{trace_id}] llm_stream_end elapsed_ms={elapsed_ms}")
-
-        except Exception as e:
-            if trace_id:
-                print(f"[trace:{trace_id}] llm_stream_error error={str(e)}")
-            self._log_error(e)
-            yield self._fallback_message(e)
+    def chat_stream(self, messages: List[Dict[str, str]], trace_id: Optional[str] = None,
+                    *, raise_errors: bool = True) -> Generator[str, None, None]:
+        # raise_errors remains accepted for existing summary callers. All failures
+        # now propagate; error strings are never model output.
+        self._require_client()
+        emitted = False
+        for attempt in range(1, 4):
+            check_cancelled()
+            response = None
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model, messages=messages, stream=True)
+                for chunk in response:
+                    check_cancelled()
+                    if chunk.choices:
+                        content = chunk.choices[0].delta.content
+                        if content:
+                            if not isinstance(content, str):
+                                raise ServiceError('llm', 'invalid_response')
+                            emitted = True
+                            yield content
+                check_cancelled()
+                if not emitted:
+                    raise ServiceError('llm', 'invalid_response')
+                self.last_error = None
+                return
+            except ExecutionCancelled:
+                raise
+            except Exception as exc:
+                error = service_error('llm', exc, partial=emitted, attempts=attempt)
+                self.last_error = error.error_type
+                if not error.retryable or attempt == 3:
+                    raise error from None
+            finally:
+                if response is not None:
+                    close = getattr(response, 'close', None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
+            time.sleep(.25 * 2 ** (attempt - 1))

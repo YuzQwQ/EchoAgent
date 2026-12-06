@@ -11,13 +11,13 @@ async function copy(): Promise<void> {
 async function detach(): Promise<void> {
   if (await desktop.openTraceWindow()) {
     trace.detached = true;
-    desktop.updateTraceWindow({ events: trace.events });
+    desktop.updateTraceWindow(trace.windowPayload());
   }
 }
 watch(
   () => trace.events.length,
   () => {
-    if (trace.detached) desktop.updateTraceWindow({ events: trace.events });
+    if (trace.detached) desktop.updateTraceWindow(trace.windowPayload());
     void nextTick();
   },
 );

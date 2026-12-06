@@ -15,6 +15,11 @@ export interface AgentClientOptions {
   getAdminToken: () => string;
 }
 
+class TicketError extends Error {}
+
+const TICKET_TIMEOUT_MS = 10_000;
+const RECONNECT_DELAY_MS = 3_000;
+
 type Listener = (event: AgentEvent) => void;
 
 const CONTROL_STATES = new Set<ControlSessionState>([
@@ -307,6 +312,8 @@ export class AgentClient {
   private listeners = new Set<Listener>();
   private textBuffer = "";
   private chunkActive = false;
+  private connectionGeneration = 0;
+  private pendingTicket: AbortController | null = null;
 
   constructor(private readonly options: AgentClientOptions) {}
 
@@ -319,61 +326,146 @@ export class AgentClient {
     for (const listener of this.listeners) listener(event);
   }
 
-  private async fetchTicket(baseUrl: string): Promise<string | null> {
-    const accessToken = this.options.getAccessToken().trim();
-    const adminToken = this.options.getAdminToken().trim();
-    if (!accessToken && !adminToken) return null;
+  private async fetchTicket(
+    baseUrl: string,
+    accessToken: string,
+    adminToken: string,
+    controller: AbortController,
+  ): Promise<string> {
     const headers: Record<string, string> = {};
     if (accessToken) headers["X-Access-Token"] = accessToken;
     if (adminToken) headers["X-Admin-Token"] = adminToken;
+    let response: Response;
     try {
-      const response = await fetch(`${baseUrl}/auth/ws-ticket`, {
+      response = await fetch(`${baseUrl}/auth/ws-ticket`, {
         method: "POST",
         headers,
+        signal: controller.signal,
       });
-      if (!response.ok) return null;
-      return (await response.json())?.ticket || null;
     } catch {
-      return null;
+      throw new TicketError(
+        controller.signal.aborted
+          ? "连接工单请求超时，请检查后端服务。"
+          : "无法获取连接工单，请检查网络和后端服务。",
+      );
     }
+    if (!response.ok)
+      throw new TicketError(
+        `连接工单请求失败（HTTP ${response.status}），请检查凭据和后端工单接口。`,
+      );
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new TicketError("连接工单响应无效，请检查后端服务。");
+    }
+    const ticket =
+      payload && typeof payload === "object" && "ticket" in payload
+        ? payload.ticket
+        : null;
+    if (
+      typeof ticket !== "string" ||
+      !/^[A-Za-z0-9_-]{1,2048}$/.test(ticket) ||
+      ticket === accessToken ||
+      ticket === adminToken
+    )
+      throw new TicketError("连接工单响应无效，请检查后端服务。");
+    return ticket;
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  private scheduleReconnect(): void {
+    if (this.manuallyClosed || this.reconnectTimer !== null) return;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect();
+    }, RECONNECT_DELAY_MS);
   }
 
   async connect(): Promise<void> {
+    const generation = ++this.connectionGeneration;
     this.manuallyClosed = false;
-    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
-    const normalized = normalizeServerAddress(this.options.getServerAddress());
-    const url = new URL(`${normalized.wsBaseUrl}/ws/chat`);
-    const accessToken = this.options.getAccessToken().trim();
-    const adminToken = this.options.getAdminToken().trim();
-    const ticket = await this.fetchTicket(normalized.baseUrl);
-    if (ticket) url.searchParams.set("ticket", ticket);
-    else if (accessToken) url.searchParams.set("access_token", accessToken);
-    else if (adminToken) url.searchParams.set("admin_token", adminToken);
-
-    this.socket?.close();
-    const socket = new WebSocket(url.toString());
-    this.socket = socket;
-    socket.onopen = () => this.emit({ type: "connected" });
-    socket.onmessage = (message) => this.handleMessage(message.data);
-    socket.onerror = () =>
-      this.emit({ type: "diagnostic", message: "WebSocket 连接异常" });
-    socket.onclose = () => {
-      if (this.socket !== socket) return;
-      this.emit({ type: "disconnected" });
-      if (!this.manuallyClosed) {
-        this.reconnectTimer = window.setTimeout(
-          () => void this.connect(),
-          3000,
+    this.clearReconnect();
+    this.pendingTicket?.abort();
+    this.pendingTicket = null;
+    const previousSocket = this.socket;
+    this.socket = null;
+    previousSocket?.close();
+    let timeout: number | undefined;
+    let controller: AbortController | null = null;
+    try {
+      const normalized = normalizeServerAddress(
+        this.options.getServerAddress(),
+      );
+      const url = new URL(`${normalized.wsBaseUrl}/ws/chat`);
+      const accessToken = this.options.getAccessToken().trim();
+      const adminToken = this.options.getAdminToken().trim();
+      if (accessToken || adminToken) {
+        controller = new AbortController();
+        this.pendingTicket = controller;
+        timeout = window.setTimeout(
+          () => controller?.abort(),
+          TICKET_TIMEOUT_MS,
         );
+        const ticket = await this.fetchTicket(
+          normalized.baseUrl,
+          accessToken,
+          adminToken,
+          controller,
+        );
+        url.searchParams.set("ticket", ticket);
       }
-    };
+      if (generation !== this.connectionGeneration || this.manuallyClosed)
+        return;
+      const socket = new WebSocket(url.toString());
+      this.socket = socket;
+      socket.onopen = () => {
+        if (this.socket === socket) this.emit({ type: "connected" });
+      };
+      socket.onmessage = (message) => {
+        if (this.socket === socket) this.handleMessage(message.data);
+      };
+      socket.onerror = () => {
+        if (this.socket === socket)
+          this.emit({ type: "diagnostic", message: "WebSocket 连接异常" });
+      };
+      socket.onclose = () => {
+        if (this.socket !== socket) return;
+        this.socket = null;
+        this.emit({ type: "disconnected" });
+        this.scheduleReconnect();
+      };
+    } catch (error) {
+      if (generation !== this.connectionGeneration || this.manuallyClosed)
+        return;
+      this.emit({
+        type: "diagnostic",
+        message:
+          error instanceof TicketError
+            ? error.message
+            : "连接未建立，请检查服务器地址和网络。",
+      });
+      this.emit({ type: "disconnected" });
+      this.scheduleReconnect();
+    } finally {
+      if (timeout !== undefined) window.clearTimeout(timeout);
+      if (this.pendingTicket === controller) this.pendingTicket = null;
+    }
   }
 
   disconnect(): void {
     this.manuallyClosed = true;
-    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
-    this.socket?.close();
+    this.connectionGeneration += 1;
+    this.clearReconnect();
+    this.pendingTicket?.abort();
+    this.pendingTicket = null;
+    const socket = this.socket;
     this.socket = null;
+    socket?.close();
   }
 
   isConnected(): boolean {
@@ -421,6 +513,7 @@ export class AgentClient {
     content: string,
     eventType: string,
     gameName: string,
+    sourceId?: string,
   ): boolean {
     return this.send({
       type: "image",
@@ -428,7 +521,12 @@ export class AgentClient {
       mode: "observer",
       event_type: eventType,
       game_context: { name: gameName },
+      source_id: sourceId,
     });
+  }
+
+  resetObserver(): boolean {
+    return this.send({ type: "observer_reset" });
   }
 
   private send(payload: Record<string, unknown>): boolean {
@@ -598,10 +696,23 @@ export class AgentClient {
         this.emit({ type: "audio", content: String(data.content || "") });
         break;
       case "error":
+        this.flushBuffer();
         this.chunkActive = false;
         this.emit({
           type: "error",
           message: String(data.content || "未知错误"),
+          service: boundedString(data.service, 60),
+          errorType: boundedString(data.error_type, 120),
+          retryable: data.retryable === true,
+          partial: data.partial === true,
+        });
+        break;
+      case "warning":
+        this.emit({
+          type: "service_warning",
+          message: String(data.content || data.message || "服务暂时不可用"),
+          service: boundedString(data.service, 60),
+          errorType: boundedString(data.error_type, 120),
         });
         break;
       default:

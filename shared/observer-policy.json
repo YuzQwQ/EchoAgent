@@ -1,0 +1,13 @@
+{
+  "analysis_width": 160,
+  "analysis_height": 90,
+  "pixel_diff_threshold": 25,
+  "change_light": 0.003,
+  "change_medium": 0.01,
+  "change_strong": 0.03,
+  "stable_frames": 2,
+  "min_interval_ms": 2500,
+  "strong_min_interval_ms": 800,
+  "debounce_ms": 1500,
+  "max_wait_ms": 6000
+}

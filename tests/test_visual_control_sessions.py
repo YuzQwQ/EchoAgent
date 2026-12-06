@@ -102,6 +102,11 @@ class _LeaseConfirmationTool(_ProtectedControlTool):
         self.executed.append(request_id)
         return json.dumps({"ok": True, "message": "lease granted"})
 
+    def to_dict(self):
+        return {"type": "function", "function": {
+            "name": self.name, "parameters": {"type": "object", "properties": {
+                "request_id": {"type": "string"}}, "required": []}}}
+
 
 class _SequenceLLM:
     def __init__(self, responses):

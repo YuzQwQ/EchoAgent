@@ -23,6 +23,7 @@ class ProposeWindowActionTool(BaseTool):
             (
                 "Capture one explicitly named foreground window and ask the visual model for one "
                 "bounded canonical mouse/keyboard action proposal. This tool never emits input. "
+                "Supply the smallest explicit allowed_actions; click needs allowed_buttons and keyboard needs allowed_keys. "
                 "If status=confirmation_required is returned, immediately call "
                 "execute_window_action with its proposal_id; do not ask for confirmation in "
                 "assistant text because the system confirmation dialog handles it. "
@@ -82,7 +83,7 @@ class ProposeWindowActionTool(BaseTool):
                             "uniqueItems": True,
                         },
                     },
-                    "required": ["window_title", "objective"],
+                    "required": ["window_title", "objective", "allowed_actions"],
                 },
             },
         }

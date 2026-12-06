@@ -9,6 +9,7 @@ from typing import Optional, Protocol
 from PIL import Image
 
 from core.desktop_control.models import ClientBounds, ControlValidationError, WindowIdentity
+from core.desktop_control.native import physical_coordinates
 
 
 class WindowBackend(Protocol):
@@ -100,6 +101,10 @@ class PyWin32WindowBackend:
         return int(win32gui.GetForegroundWindow() or 0) == int(hwnd)
 
     def snapshot(self, hwnd: int) -> WindowIdentity:
+        with physical_coordinates():
+            return self._snapshot_physical(hwnd)
+
+    def _snapshot_physical(self, hwnd: int) -> WindowIdentity:
         try:
             import win32gui
             import win32process
@@ -116,10 +121,14 @@ class PyWin32WindowBackend:
         foreground = int(win32gui.GetForegroundWindow() or 0) == int(hwnd)
         client = win32gui.GetClientRect(hwnd)
         origin = win32gui.ClientToScreen(hwnd, (client[0], client[1]))
-        width = int(client[2] - client[0])
-        height = int(client[3] - client[1])
+        endpoint = win32gui.ClientToScreen(hwnd, (client[2], client[3]))
+        width = int(endpoint[0] - origin[0])
+        height = int(endpoint[1] - origin[1])
         try:
-            dpi = int(ctypes.windll.user32.GetDpiForWindow(hwnd) or 96)
+            dpi_reader = ctypes.WinDLL('user32', use_last_error=True).GetDpiForWindow
+            dpi_reader.argtypes = [wintypes.HWND]
+            dpi_reader.restype = wintypes.UINT
+            dpi = int(dpi_reader(hwnd) or 96)
         except (AttributeError, OSError):
             dpi = 96
         return WindowIdentity(
@@ -285,6 +294,14 @@ class VisibleWindowResolver:
 
 class WindowFrameCapture:
     def capture_png(self, target: WindowIdentity, max_edge: int = 1600) -> bytes:
+        with physical_coordinates():
+            resolver = VisibleWindowResolver()
+            resolver.revalidate(target, require_foreground=False, require_same_bounds=True)
+            result = self._capture_physical(target, max_edge)
+            resolver.revalidate(target, require_foreground=False, require_same_bounds=True)
+            return result
+
+    def _capture_physical(self, target: WindowIdentity, max_edge: int) -> bytes:
         try:
             import win32con
             import win32gui
@@ -307,9 +324,12 @@ class WindowFrameCapture:
         bitmap.CreateCompatibleBitmap(mfc_dc, width, height)
         save_dc.SelectObject(bitmap)
         try:
-            result = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 3)
+            printer = ctypes.WinDLL('user32', use_last_error=True).PrintWindow
+            printer.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+            printer.restype = wintypes.BOOL
+            result = printer(hwnd, save_dc.GetSafeHdc(), 3)
             if result != 1:
-                result = ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 0)
+                result = printer(hwnd, save_dc.GetSafeHdc(), 0)
             if result != 1:
                 raise ControlValidationError("capture_failed", "Windows did not capture the target")
             info = bitmap.GetInfo()
@@ -319,6 +339,10 @@ class WindowFrameCapture:
             )
             offset_x = target.client_bounds.left - window_rect[0]
             offset_y = target.client_bounds.top - window_rect[1]
+            if (offset_x < 0 or offset_y < 0
+                    or offset_x + target.client_bounds.width > width
+                    or offset_y + target.client_bounds.height > height):
+                raise ControlValidationError("target_bounds_changed", "Client bounds no longer match capture")
             image = image.crop(
                 (
                     offset_x,

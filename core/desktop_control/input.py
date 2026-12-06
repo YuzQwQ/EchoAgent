@@ -5,7 +5,7 @@ import time
 from abc import ABC, abstractmethod
 from typing import Iterable, Optional
 
-from config import config
+from core.desktop_control.settings import control_settings
 from core.desktop_control.models import (
     ActionBurst,
     ActionType,
@@ -130,7 +130,9 @@ def validate_action_burst(
     allowed_actions: Iterable[ActionType] = PHASE1_ACTIONS,
     allowed_keys: Iterable[str] = SAFE_KEYS,
     allowed_buttons: Iterable[str] = SAFE_BUTTONS,
+    settings=None,
 ) -> ActionBurst:
+    config = control_settings(settings)
     action_scope = frozenset(allowed_actions)
     key_scope = frozenset(str(key).lower() for key in allowed_keys)
     button_scope = frozenset(str(button).lower() for button in allowed_buttons)
@@ -166,9 +168,11 @@ def validate_action_burst(
 class DesktopInputAdapter(ABC):
     accepts_canonical_actions = True
 
-    def __init__(self):
+    def __init__(self, *, settings=None):
+        self.settings = settings
         self._held_keys: set[str] = set()
         self._held_buttons: set[str] = set()
+        self._state_lock = threading.RLock()
 
     def execute(
         self,
@@ -181,7 +185,7 @@ class DesktopInputAdapter(ABC):
         token = cancellation or CancellationToken()
         started = time.monotonic()
         try:
-            validate_action_burst(burst)
+            validate_action_burst(burst, settings=self.settings)
             if not target.visible or target.minimized or not target.foreground:
                 raise ControlValidationError(
                     "target_not_foreground", "Desktop input requires a visible foreground target"
@@ -216,6 +220,8 @@ class DesktopInputAdapter(ABC):
         error_type = None
         message = "Desktop input burst completed"
         try:
+            if self._held_keys or self._held_buttons:
+                self.release_all()
             for action in burst.actions:
                 if token.cancelled:
                     error_type = "cancelled"
@@ -232,6 +238,9 @@ class DesktopInputAdapter(ABC):
         finally:
             try:
                 self.release_all()
+            except Exception:
+                error_type = "input_release_failed"
+                message = "Failed to release all held input; execution stopped"
             finally:
                 _PROCESS_INPUT_LOCK.release()
         elapsed = int((time.monotonic() - started) * 1000)
@@ -296,88 +305,102 @@ class WindowsDesktopInputAdapter(DesktopInputAdapter):
         "page_down": 0x22,
     }
 
-    def __init__(self):
-        super().__init__()
-        try:
-            import win32api
-            import win32con
-        except ImportError as exc:
-            raise ControlValidationError(
-                "input_backend_unavailable", "Windows desktop input requires pywin32"
-            ) from exc
-        self.win32api = win32api
-        self.win32con = win32con
+    _BUTTONS = {"left": (0x0002, 0x0004, 0x01), "right": (0x0008, 0x0010, 0x02), "middle": (0x0020, 0x0040, 0x04)}
+    _EXTENDED = frozenset({"left", "right", "up", "down", "home", "end", "page_up", "page_down"})
+
+    def __init__(self, *, native=None, resolver=None, settings=None):
+        super().__init__(settings=settings)
+        from core.desktop_control.native import WindowsSendInput
+        from core.desktop_control.windows import VisibleWindowResolver
+        self.native = native if native is not None else WindowsSendInput()
+        self.resolver = resolver if resolver is not None else VisibleWindowResolver()
 
     def _vk(self, key: str) -> int:
-        normalized = key.lower()
-        if normalized in self._VK:
-            return self._VK[normalized]
-        if len(normalized) == 1 and normalized in SAFE_KEYS:
-            return ord(normalized.upper())
-        raise ControlValidationError("invalid_key", f"Unsupported key {key!r}")
+        if key in self._VK:
+            return self._VK[key]
+        if len(key) == 1 and key in SAFE_KEYS:
+            return ord(key.upper())
+        raise ControlValidationError("invalid_key", "Unsupported key")
 
-    def _point(self, action, target: WindowIdentity) -> tuple[int, int]:
-        return target.client_bounds.normalized_to_screen(float(action.x), float(action.y))
+    def _guard(self, target, token):
+        if token.cancelled:
+            raise ControlValidationError("cancelled", "Desktop input was cancelled")
+        if control_settings(self.settings).VISUAL_CONTROL_KILL_SWITCH:
+            raise ControlValidationError("visual_control_killed", "Desktop input is disabled by kill switch")
+        self.resolver.revalidate(target, require_foreground=True, require_same_bounds=True)
+        if any(self.native.key_down(vk) for vk in (0x10, 0x11, 0x12, 0x5B, 0x5C)):
+            raise ControlValidationError("input_user_key_held", "Release system modifiers before input")
+
+    def _move_event(self, action, target):
+        from core.desktop_control.native import absolute_point
+        x = float(action.x) if action.x is not None else .5
+        y = float(action.y) if action.y is not None else .5
+        point = target.client_bounds.normalized_to_screen(x, y)
+        dx, dy = absolute_point(*point, self.native.virtual_rect())
+        return self.native.mouse(0xC001, dx, dy)  # MOVE | ABSOLUTE | VIRTUALDESK
 
     def _execute_action(self, action, target: WindowIdentity, token: CancellationToken):
-        if action.type == ActionType.MOVE:
-            self.win32api.SetCursorPos(self._point(action, target))
-            return
         if action.type == ActionType.CLICK:
-            self.win32api.SetCursorPos(self._point(action, target))
-            flags = {
-                "left": (self.win32con.MOUSEEVENTF_LEFTDOWN, self.win32con.MOUSEEVENTF_LEFTUP),
-                "right": (self.win32con.MOUSEEVENTF_RIGHTDOWN, self.win32con.MOUSEEVENTF_RIGHTUP),
-                "middle": (self.win32con.MOUSEEVENTF_MIDDLEDOWN, self.win32con.MOUSEEVENTF_MIDDLEUP),
-            }[action.button]
+            down, up, vk = self._BUTTONS[action.button]
             for _ in range(int(action.clicks or 1)):
-                self._held_buttons.add(str(action.button))
-                self.win32api.mouse_event(flags[0], 0, 0, 0, 0)
-                self.win32api.mouse_event(flags[1], 0, 0, 0, 0)
-                self._held_buttons.discard(str(action.button))
+                with self._state_lock:
+                    self._guard(target, token)
+                    if self.native.key_down(vk):
+                        raise ControlValidationError("input_user_key_held", "Release the mouse button before input")
+                    self._held_buttons.add(action.button)
+                    self.native.send([self._move_event(action, target), self.native.mouse(down), self.native.mouse(up)])
+                    self._held_buttons.discard(action.button)
             return
-        if action.type == ActionType.SCROLL:
-            if action.x is not None:
-                self.win32api.SetCursorPos(self._point(action, target))
-            self.win32api.mouse_event(
-                self.win32con.MOUSEEVENTF_WHEEL,
-                0,
-                0,
-                int(action.scroll_delta or 0) * self.win32con.WHEEL_DELTA,
-                0,
-            )
+        if action.type in {ActionType.MOVE, ActionType.SCROLL}:
+            with self._state_lock:
+                self._guard(target, token)
+                events = [self._move_event(action, target)]
+                if action.type == ActionType.SCROLL:
+                    events.append(self.native.mouse(0x0800, data=int(action.scroll_delta or 0) * 120))
+                self.native.send(events)
             return
         if action.type in {ActionType.KEY_PRESS, ActionType.KEY_HOLD}:
             key = str(action.key)
             vk = self._vk(key)
-            self.win32api.keybd_event(vk, 0, 0, 0)
-            self._held_keys.add(key)
-            if action.type == ActionType.KEY_HOLD:
-                if token.wait((action.duration_ms or 0) / 1000):
-                    raise ControlValidationError("cancelled", "Desktop input burst was cancelled")
-            self.win32api.keybd_event(vk, 0, self.win32con.KEYEVENTF_KEYUP, 0)
-            self._held_keys.discard(key)
+            extended = 1 if key in self._EXTENDED else 0
+            with self._state_lock:
+                self._guard(target, token)
+                if self.native.key_down(vk):
+                    raise ControlValidationError("input_user_key_held", "Release the target key before input")
+                self._held_keys.add(key)
+                if action.type == ActionType.KEY_PRESS:
+                    self.native.send([self.native.key(vk, extended), self.native.key(vk, extended | 2)])
+                    self._held_keys.discard(key)
+                    return
+                self.native.send([self.native.key(vk, extended)])
+            if token.wait((action.duration_ms or 0) / 1000):
+                raise ControlValidationError("cancelled", "Desktop input was cancelled")
+            with self._state_lock:
+                # Releasing is mandatory even after focus/geometry changes.
+                if key in self._held_keys:
+                    self.native.send([self.native.key(vk, extended | 2)])
+                    self._held_keys.discard(key)
             return
         raise ControlValidationError("disallowed_action", "Unsupported desktop input action")
 
     def release_all(self):
-        button_up_flags = {
-            "left": self.win32con.MOUSEEVENTF_LEFTUP,
-            "right": self.win32con.MOUSEEVENTF_RIGHTUP,
-            "middle": self.win32con.MOUSEEVENTF_MIDDLEUP,
-        }
-        for button in list(self._held_buttons):
-            try:
-                self.win32api.mouse_event(button_up_flags[button], 0, 0, 0, 0)
-            finally:
-                self._held_buttons.discard(button)
-        for key in list(self._held_keys):
-            try:
-                self.win32api.keybd_event(
-                    self._vk(key), 0, self.win32con.KEYEVENTF_KEYUP, 0
-                )
-            finally:
-                self._held_keys.discard(key)
+        failed = False
+        with self._state_lock:
+            for button in list(self._held_buttons):
+                try:
+                    self.native.send([self.native.mouse(self._BUTTONS[button][1])])
+                    self._held_buttons.discard(button)
+                except Exception:
+                    failed = True
+            for key in list(self._held_keys):
+                try:
+                    flags = 2 | (1 if key in self._EXTENDED else 0)
+                    self.native.send([self.native.key(self._vk(key), flags)])
+                    self._held_keys.discard(key)
+                except Exception:
+                    failed = True
+        if failed:
+            raise ControlValidationError("input_release_failed", "Failed to release all held input")
 
 
 def process_input_lock_for_tests():

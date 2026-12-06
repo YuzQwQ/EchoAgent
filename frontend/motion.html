@@ -135,7 +135,7 @@
         };
 
         // 接收动作数据
-        window.echoDesktop.onInitMotions((motions) => {
+        window.echoMotion.onInitMotions((motions) => {
             renderMotions(motions);
         });
 
@@ -186,7 +186,7 @@
                     
                     btn.addEventListener('click', () => {
                         // 发送播放指令
-                        window.echoDesktop.triggerMotion({ group, index, name: displayName });
+                        window.echoMotion.triggerMotion({ group, index });
                     });
                     
                     grid.appendChild(btn);

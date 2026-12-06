@@ -617,6 +617,8 @@ class VisualControlServiceTests(unittest.TestCase):
         )
         with self._enabled():
             result = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game",
                 objective="Continue safely",
                 execution_context={"owner_id": "owner"},
@@ -631,6 +633,8 @@ class VisualControlServiceTests(unittest.TestCase):
         backend.windows[101] = _window(foreground=False)
         with self._enabled():
             result = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game",
                 objective="Inspect and propose one click",
                 execution_context={"owner_id": "owner"},
@@ -644,6 +648,8 @@ class VisualControlServiceTests(unittest.TestCase):
         service, _, _ = self._service(store=store)
         with self._enabled():
             proposed = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game",
                 objective="Click",
                 execution_context={"owner_id": "owner-a"},
@@ -659,6 +665,8 @@ class VisualControlServiceTests(unittest.TestCase):
         service, _, _ = self._service()
         with self._enabled():
             proposed = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game", objective="Click", execution_context={"owner_id": "owner"}
             )
             service.execute(proposal_id=proposed["proposal_id"], execution_context={"owner_id": "owner"})
@@ -667,7 +675,7 @@ class VisualControlServiceTests(unittest.TestCase):
             self.assertEqual("proposal_replayed", replayed.exception.error_type)
         with mock.patch.object(config, "VISUAL_CONTROL_KILL_SWITCH", True):
             with self.assertRaises(ControlValidationError) as killed:
-                service.propose(window_title="Safe Game", objective="Click", execution_context={"owner_id": "owner"})
+                service.propose(allowed_actions=["click"], allowed_buttons=["left"], window_title="Safe Game", objective="Click", execution_context={"owner_id": "owner"})
             self.assertEqual("visual_control_killed", killed.exception.error_type)
 
     def test_pending_proposal_store_is_bounded(self):
@@ -722,6 +730,8 @@ class VisualControlServiceTests(unittest.TestCase):
             for current_service, current_backend, mode, adapter in cases:
                 with self.subTest(mode=mode):
                     proposal = current_service.propose(
+                        allowed_actions=["click"],
+                        allowed_buttons=["left"],
                         window_title="Safe Game",
                         objective="Click",
                         execution_context={"owner_id": "owner"},
@@ -754,6 +764,8 @@ class VisualControlServiceTests(unittest.TestCase):
         )
         with self._enabled():
             proposal = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game",
                 objective="Click",
                 execution_context={"owner_id": "owner"},
@@ -778,6 +790,8 @@ class VisualControlServiceTests(unittest.TestCase):
 
         with self._enabled():
             proposal = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game",
                 objective="Click",
                 execution_context={"owner_id": "owner"},
@@ -796,6 +810,8 @@ class VisualControlServiceTests(unittest.TestCase):
         service, backend, _ = self._service(adapter=adapter)
         with self._enabled():
             proposal = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game",
                 objective="Click",
                 execution_context={"owner_id": "owner"},
@@ -815,6 +831,8 @@ class VisualControlServiceTests(unittest.TestCase):
         backend.activate_succeeds = False
         with self._enabled():
             proposal = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game",
                 objective="Click",
                 execution_context={"owner_id": "owner"},
@@ -860,6 +878,8 @@ class VisualControlAgentIntegrationTests(unittest.TestCase):
             VISUAL_CONTROL_KILL_SWITCH=False,
         ):
             proposed = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game",
                 objective="Click",
                 execution_context={"owner_id": "owner"},
@@ -937,6 +957,8 @@ class VisualControlAgentIntegrationTests(unittest.TestCase):
             VISUAL_CONTROL_KILL_SWITCH=False,
         ):
             proposed = service.propose(
+                allowed_actions=["click"],
+                allowed_buttons=["left"],
                 window_title="Safe Game",
                 objective="Click",
                 execution_context={"owner_id": "owner"},

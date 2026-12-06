@@ -40,6 +40,8 @@ class PendingToolConfirmation:
     expires_at: float
     continuation: ToolLoopContinuation
     public_payload: Dict[str, Any]
+    tool_instance: Any = None
+    tool_metadata: Any = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,8 @@ class ConfirmationResolution:
     approved: bool
     frozen_kwargs: Dict[str, Any]
     error_type: Optional[str] = None
+    tool_instance: Any = None
+    tool_metadata: Any = None
 
 
 class ConfirmationLookupError(ValueError):

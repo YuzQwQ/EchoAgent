@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Optional
 
-from config import config
+from core.desktop_control.settings import control_settings
 from core.desktop_control.input import (
     canonicalize_action_types,
     canonicalize_buttons,
@@ -20,7 +20,7 @@ from core.desktop_control.models import (
     ControlValidationError,
     WindowIdentity,
 )
-from core.tools.base import RuntimeMode
+from core.runtime_mode import RuntimeMode
 
 
 class LeaseState(str, Enum):
@@ -57,7 +57,9 @@ class ControlLeaseScope:
         max_actions: int,
         max_cycles: int,
         cadence_ms: int,
+        settings=None,
     ) -> "ControlLeaseScope":
+        config = control_settings(settings)
         owner = str(owner_id or "").strip()
         if not owner:
             raise ControlValidationError("owner_required", "A control lease requires an owner")
@@ -250,10 +252,27 @@ class ControlLeaseMatch:
 
 
 class ControlLeaseStore:
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+    MAX_LEASES = 128
+    TERMINAL_TTL_SECONDS = 300
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic, *, settings=None):
+        self.settings = settings
         self.clock = clock
         self._leases: dict[str, ControlLease] = {}
         self._lock = threading.RLock()
+
+    def _prune_locked(self, now, *, reserve=False):
+        terminal = []
+        for lease_id, lease in list(self._leases.items()):
+            if lease.refresh_state(now) != LeaseState.ACTIVE:
+                # Expiry is an upper bound even for early revocations; no new authority
+                # can be created by retaining a terminal record for diagnostics.
+                if now >= lease.expires_at + self.TERMINAL_TTL_SECONDS:
+                    del self._leases[lease_id]
+                else:
+                    terminal.append(lease_id)
+        while terminal and len(self._leases) >= self.MAX_LEASES + (0 if reserve else 1):
+            del self._leases[terminal.pop(0)]
 
     def grant(self, request: ControlLeaseRequest) -> ControlLease:
         now = self.clock()
@@ -270,11 +289,15 @@ class ControlLeaseStore:
             remaining_cycles=request.scope.max_cycles,
         )
         with self._lock:
+            self._prune_locked(now, reserve=True)
+            if len(self._leases) >= self.MAX_LEASES:
+                raise ControlValidationError("lease_capacity", "Live lease capacity reached")
             self._leases[lease.lease_id] = lease
         return lease
 
     def get(self, lease_id: str) -> Optional[ControlLease]:
         with self._lock:
+            self._prune_locked(self.clock())
             lease = self._leases.get(str(lease_id or ""))
         if lease is not None:
             lease.refresh_state(self.clock())
@@ -300,7 +323,7 @@ class ControlLeaseStore:
         if state != LeaseState.ACTIVE:
             return ControlLeaseMatch(False, f"lease_{state.value}", lease.lease_id, owner_id, target_ref, mode, action_count)
         scope = lease.scope
-        reason = _scope_mismatch(scope, owner_id, target, mode, burst)
+        reason = _scope_mismatch(scope, owner_id, target, mode, burst, settings=self.settings)
         if reason is None and action_count > lease.remaining_actions:
             reason = "lease_action_limit"
         if reason is None and lease.remaining_cycles <= 0:
@@ -348,7 +371,9 @@ def new_lease_request(
     objective: str,
     visual_skills=(),
     clock: Callable[[], float] = time.monotonic,
+    settings=None,
 ) -> ControlLeaseRequest:
+    config = control_settings(settings)
     cleaned_objective = str(objective or "").strip()
     if not cleaned_objective:
         raise ControlValidationError("missing_objective", "A control lease requires an objective")
@@ -405,6 +430,7 @@ def _scope_mismatch(
     target: WindowIdentity,
     runtime_mode: RuntimeMode,
     burst: ActionBurst,
+    *, settings=None,
 ) -> Optional[str]:
     if scope.owner_id != str(owner_id or ""):
         return "lease_owner_mismatch"
@@ -418,6 +444,7 @@ def _scope_mismatch(
             allowed_actions=scope.allowed_actions,
             allowed_keys=scope.allowed_keys,
             allowed_buttons=scope.allowed_buttons,
+            settings=settings,
         )
     except ControlValidationError as exc:
         return f"lease_scope_{exc.error_type}"

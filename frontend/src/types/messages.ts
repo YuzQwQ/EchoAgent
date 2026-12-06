@@ -214,5 +214,18 @@ export type AgentEvent =
     }
   | { type: "audio_stream"; sequenceId: number; content: string }
   | { type: "audio"; content: string }
-  | { type: "error"; message: string }
+  | {
+      type: "error";
+      message: string;
+      service?: string;
+      errorType?: string;
+      retryable?: boolean;
+      partial?: boolean;
+    }
+  | {
+      type: "service_warning";
+      message: string;
+      service?: string;
+      errorType?: string;
+    }
   | { type: "diagnostic"; message: string };

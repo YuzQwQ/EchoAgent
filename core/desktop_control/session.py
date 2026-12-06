@@ -85,6 +85,7 @@ class VisualControlSession:
     cancellation: CancellationToken = field(default_factory=CancellationToken, repr=False)
     emitter: Optional[Callable[[dict], None]] = field(default=None, repr=False)
     thread: Optional[threading.Thread] = field(default=None, repr=False)
+    delivery_failures: int = 0
 
 
 class _LeaseProtectedInputBoundary(BaseTool):
@@ -105,6 +106,8 @@ class _LeaseProtectedInputBoundary(BaseTool):
 
 
 class VisualWindowControlManager:
+    MAX_PENDING_REQUESTS = 128
+
     def __init__(
         self,
         *,
@@ -202,10 +205,16 @@ class VisualWindowControlManager:
         with self._lock:
             self._prune_pending_locked()
             active = self._session
-            if active is not None and active.state not in TERMINAL_STATES:
+            if self._session_busy(active):
                 raise ControlValidationError(
                     "control_session_busy", "Another visual control session is already active"
                 )
+            # Retrying after denial creates a new frozen request, never revives the
+            # old identifier. Main Agent confirmations are independently single-use.
+            self._pending = {key: item for key, item in self._pending.items()
+                             if item.scope.owner_id != owner_id}
+            if len(self._pending) >= self.MAX_PENDING_REQUESTS:
+                raise ControlValidationError("lease_request_capacity", "Pending lease capacity reached")
             self._pending[request.request_id] = request
         return request
 
@@ -238,7 +247,7 @@ class VisualWindowControlManager:
         self._assert_available()
         with self._lock:
             self._prune_pending_locked()
-            request = self._pending.pop(str(request_id or ""), None)
+            request = self._pending.get(str(request_id or ""))
             if request is None:
                 raise ControlValidationError(
                     "lease_request_not_found", "The frozen lease request does not exist"
@@ -248,7 +257,7 @@ class VisualWindowControlManager:
                     "lease_owner_mismatch", "The lease request belongs to another owner"
                 )
             active = self._session
-            if active is not None and active.state not in TERMINAL_STATES:
+            if self._session_busy(active):
                 raise ControlValidationError(
                     "control_session_busy", "Another visual control session is already active"
                 )
@@ -260,6 +269,7 @@ class VisualWindowControlManager:
                     "target_identity_changed", "The authorized window identity changed"
                 )
             lease = self.leases.grant(request)
+            self._pending.pop(request.request_id, None)
             now = self.clock()
             session = VisualControlSession(
                 session_id=secrets.token_urlsafe(18),
@@ -430,18 +440,27 @@ class VisualWindowControlManager:
                 if session.cancellation.wait(session.lease.scope.cadence_ms / 1000.0):
                     continue
         finally:
-            self.input_adapter.release_all()
-            with self._lock:
-                if session.state == ControlSessionState.STOPPING:
-                    self._transition_locked(session, ControlSessionState.STOPPED)
-                self._emit(
-                    session,
-                    "control_session_terminal",
-                    f"Visual control session is {session.state.value}",
-                    state=session.state.value,
-                )
+            session.lease.revoke("session_terminal")
+            session.cancellation.cancel()
+            try:
+                self.input_adapter.release_all()
+            except Exception:
+                with self._lock:
+                    session.state = ControlSessionState.FAILED
+                    session.last_outcome = "input_release_failed"
+            finally:
+                with self._lock:
+                    if session.state == ControlSessionState.STOPPING:
+                        self._transition_locked(session, ControlSessionState.STOPPED)
+                    self._emit(
+                        session, "control_session_terminal",
+                        f"Visual control session is {session.state.value}", state=session.state.value,
+                    )
 
     def _run_cycle(self, session: VisualControlSession) -> bool:
+        with self._lock:
+            if self._session is not session or session.cancellation.cancelled:
+                raise ControlValidationError("session_not_active", "Session no longer owns input")
         self._assert_available()
         with self._lock:
             cancellation = session.cancellation
@@ -456,6 +475,8 @@ class VisualWindowControlManager:
         target = self._activate_target(lease.scope.target, cancellation)
         before = self.capture.capture_png(target, config.VISUAL_CONTROL_MAX_FRAME_EDGE)
         self._emit(session, "control_frame_observed", "Captured a bounded target frame")
+        if cancellation.cancelled:
+            return False
         recent = [entry.safe_summary() for entry in session.history]
         decision = self.grounding.propose(
             before,
@@ -485,10 +506,14 @@ class VisualWindowControlManager:
             ),
         )
         if decision.action_burst is None:
+            if cancellation.cancelled:
+                return False
             raise ControlValidationError(
                 "no_action", decision.pause_reason or "Vision did not select a safe action"
             )
         burst = decision.action_burst
+        if cancellation.cancelled:
+            return False
         validate_action_burst(
             burst,
             allowed_actions=lease.scope.allowed_actions,
@@ -600,6 +625,8 @@ class VisualWindowControlManager:
                 error_type=error_type,
                 cycle=session.cycle_count,
             )
+            if session.cancellation.cancelled or session.state in TERMINAL_STATES:
+                return False
             if (
                 not success
                 and session.consecutive_failures
@@ -677,7 +704,7 @@ class VisualWindowControlManager:
 
     def _pause_for_safety(self, session, reason: str, message: str):
         with self._condition:
-            if session.state == ControlSessionState.STOPPING:
+            if session.state == ControlSessionState.STOPPING or session.state in TERMINAL_STATES:
                 return
             self._transition_locked(session, ControlSessionState.PAUSED, reason)
             session.last_outcome = message[:300]
@@ -760,6 +787,7 @@ class VisualWindowControlManager:
             "pause_reason": session.pause_reason,
             "last_scene_summary": session.last_scene_summary,
             "last_outcome": session.last_outcome,
+            "delivery_failures": session.delivery_failures,
             "history": [item.safe_summary() for item in session.history],
             "visual_skill_count": len(session.lease.visual_skills),
             "visual_skill_ids": [item.id for item in session.lease.visual_skills],
@@ -771,7 +799,7 @@ class VisualWindowControlManager:
 
     def _emit(self, session, event: str, message: str, level: str = "info", **fields):
         emitter = session.emitter
-        if emitter is None:
+        if emitter is None or session.delivery_failures:
             return
         lease = session.lease.safe_summary(self.clock())
         payload = {
@@ -810,7 +838,20 @@ class VisualWindowControlManager:
         try:
             emitter(payload)
         except Exception:
-            pass
+            with self._condition:
+                session.delivery_failures = min(1000, session.delivery_failures + 1)
+                session.last_outcome = "control_event_delivery_failed"
+                session.state = ControlSessionState.FAILED
+                session.cancellation.cancel()
+                session.lease.revoke("control_event_delivery_failed")
+                self._condition.notify_all()
+
+    @staticmethod
+    def _session_busy(session):
+        return session is not None and (
+            session.state not in TERMINAL_STATES
+            or (session.thread is not None and session.thread.is_alive())
+        )
 
     def _prune_pending_locked(self):
         now = self.clock()

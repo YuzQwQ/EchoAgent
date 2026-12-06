@@ -1,6 +1,7 @@
 from core.tools.base import (
     AccessCategory,
     BaseTool,
+    NoArgumentTool,
     RiskLevel,
     RuntimeMode,
     ToolMetadata,
@@ -11,8 +12,12 @@ from config import config
 import os
 import subprocess
 import time
+import threading
+from core.service_errors import close_service
 
-class ProjectHistoryTool(BaseTool):
+_LOCAL_TEXT_WRITE_LOCK = threading.RLock()
+
+class ProjectHistoryTool(NoArgumentTool):
     def __init__(self):
         description = (
             "项目历史记录工具。用于查询项目的最近变更和 Git 提交记录。"
@@ -38,7 +43,7 @@ class ProjectHistoryTool(BaseTool):
         except Exception as e:
             return f"无法获取项目历史: {str(e)} (可能未安装 git 或不是 git 仓库)"
 
-class VisionCapabilityTool(BaseTool):
+class VisionCapabilityTool(NoArgumentTool):
     def __init__(self):
         # 动态检测视觉模型配置
         model = config.VISION_MODEL
@@ -65,7 +70,7 @@ class VisionCapabilityTool(BaseTool):
     def execute(self, **kwargs):
         return "这是被动触发的能力，当检测到图片输入时自动执行。"
 
-class TTSCapabilityTool(BaseTool):
+class TTSCapabilityTool(NoArgumentTool):
     def __init__(self):
         voice = config.EDGE_TTS_VOICE
         provider = "Edge TTS (Microsoft)"
@@ -89,7 +94,7 @@ class TTSCapabilityTool(BaseTool):
     def execute(self, **kwargs):
         return "这是被动触发的能力，每次回复生成后自动执行。"
 
-class MemoryCapabilityTool(BaseTool):
+class MemoryCapabilityTool(NoArgumentTool):
     def __init__(self):
         max_rounds = config.MAX_HISTORY_ROUNDS
         description = (
@@ -107,7 +112,7 @@ class MemoryCapabilityTool(BaseTool):
     def execute(self, **kwargs):
         return "这是后台自动运行的能力。"
 
-class SystemSelfAwarenessTool(BaseTool):
+class SystemSelfAwarenessTool(NoArgumentTool):
     def __init__(self):
         # 动态获取当前配置
         model_name = config.PRIMARY_MODEL_NAME
@@ -139,7 +144,7 @@ class SystemSelfAwarenessTool(BaseTool):
             "Status: All Systems Nominal."
         )
 
-class GetCurrentTimeTool(BaseTool):
+class GetCurrentTimeTool(NoArgumentTool):
     def __init__(self):
         description = "获取当前系统时间。当用户询问'现在几点了'或'今天是几号'时，使用此工具。"
         super().__init__(
@@ -162,9 +167,11 @@ class GetCurrentTimeTool(BaseTool):
 
 class LocalTextToolBase(BaseTool):
     max_read_chars = 4000
+    max_write_bytes = 64 * 1024
+    max_file_bytes = 1024 * 1024
 
     def __init__(self, name: str, description: str, metadata: ToolMetadata):
-        self.workspace_root = os.path.abspath(config.WORKSPACE_ROOT)
+        self.workspace_root = os.path.realpath(os.path.abspath(config.WORKSPACE_ROOT))
         os.makedirs(self.workspace_root, exist_ok=True)
         super().__init__(name, description, metadata)
 
@@ -185,6 +192,13 @@ class LocalTextToolBase(BaseTool):
         parts = [part for part in cleaned.split(os.sep) if part not in ("", ".")]
         if not parts or any(part == ".." for part in parts):
             raise ValueError("路径不能包含 .. 或逃逸工作区")
+        devices = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+        devices.update(f"{prefix}{index}" for prefix in ("COM", "LPT") for index in "123456789¹²³")
+        for part in parts:
+            if (part.endswith((".", " ")) or any(char in part for char in '<>:"|?*')
+                    or any(ord(char) < 32 for char in part)
+                    or part.split('.')[0].upper() in devices):
+                raise ValueError("不允许设备名、数据流或特殊路径")
 
         filename = parts[-1]
         root, ext = os.path.splitext(filename)
@@ -198,7 +212,55 @@ class LocalTextToolBase(BaseTool):
         target_path = os.path.abspath(os.path.join(self.workspace_root, *parts))
         if not self._is_within_workspace(target_path):
             raise ValueError("路径不在允许的工作区内")
+        if not self._is_within_workspace(os.path.realpath(target_path)):
+            raise ValueError("链接路径逃逸工作区")
+        current = self.workspace_root
+        for part in parts:
+            current = os.path.join(current, part)
+            if os.path.lexists(current):
+                info = os.lstat(current)
+                if os.path.islink(current) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                    raise ValueError("不允许链接或重解析点")
+                if os.path.isfile(current) and info.st_nlink > 1:
+                    raise ValueError("不允许多重硬链接文件")
         return target_path
+
+    def _write_text(self, path, content, *, append=False):
+        if not isinstance(content, str):
+            raise ValueError("content 必须为文本")
+        # Bound characters before allocating the UTF-8 representation.
+        if len(content) > self.max_write_bytes:
+            raise ValueError("单次写入超过大小限制")
+        data = content.encode('utf-8')
+        if len(data) > self.max_write_bytes:
+            raise ValueError("单次写入超过大小限制")
+        with _LOCAL_TEXT_WRITE_LOCK:
+            target = self._resolve_txt_path(path)
+            prefix = b''
+            existing_size = os.path.getsize(target) if os.path.exists(target) else 0
+            if append and existing_size:
+                if existing_size >= self.max_file_bytes:
+                    raise ValueError("结果文件超过大小限制")
+                with open(target, 'rb') as stream:
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) not in (b'\n', b'\r'):
+                        prefix = b'\n'
+            if len(data) + len(prefix) + (existing_size if append else 0) > self.max_file_bytes:
+                raise ValueError("结果文件超过大小限制")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            target = self._resolve_txt_path(path)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+            with os.fdopen(os.open(target, flags, 0o600), 'r+b') as stream:
+                if os.fstat(stream.fileno()).st_nlink > 1:
+                    raise ValueError("不允许多重硬链接文件")
+                if append:
+                    stream.seek(0, os.SEEK_END)
+                    if stream.tell() != existing_size:
+                        raise ValueError("文件在写入前发生变化")
+                else:
+                    stream.truncate(0)
+                stream.write(prefix + data)
+            return target
 
 
 class CreateTextFileTool(LocalTextToolBase):
@@ -210,7 +272,7 @@ class CreateTextFileTool(LocalTextToolBase):
         super().__init__(
             "create_text_file",
             description,
-            build_tool_metadata(Toolset.LOCAL_FILES, RiskLevel.MEDIUM, AccessCategory.WRITE),
+            build_tool_metadata(Toolset.LOCAL_FILES, RiskLevel.MEDIUM, AccessCategory.WRITE, requires_confirmation=True),
         )
 
     def to_dict(self):
@@ -281,10 +343,7 @@ class WriteTextFileTool(LocalTextToolBase):
         try:
             if content is None:
                 return "【文本文件写入失败】缺少 content 参数"
-            target_path = self._resolve_txt_path(path)
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            with open(target_path, "w", encoding="utf-8") as f:
-                f.write(str(content))
+            target_path = self._write_text(path, content)
             return f"【文本文件写入成功】{target_path}"
         except Exception as e:
             return f"【文本文件写入失败】{str(e)}"
@@ -300,7 +359,7 @@ class AppendTextFileTool(LocalTextToolBase):
         super().__init__(
             "append_text_file",
             description,
-            build_tool_metadata(Toolset.LOCAL_FILES, RiskLevel.MEDIUM, AccessCategory.WRITE),
+            build_tool_metadata(Toolset.LOCAL_FILES, RiskLevel.MEDIUM, AccessCategory.WRITE, requires_confirmation=True),
         )
 
     def to_dict(self):
@@ -324,18 +383,7 @@ class AppendTextFileTool(LocalTextToolBase):
         try:
             if content is None:
                 return "【文本文件追加失败】缺少 content 参数"
-            target_path = self._resolve_txt_path(path)
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            text = str(content)
-            needs_leading_newline = False
-            if os.path.exists(target_path) and os.path.getsize(target_path) > 0:
-                with open(target_path, "rb") as f:
-                    f.seek(-1, os.SEEK_END)
-                    needs_leading_newline = f.read(1) not in (b"\n", b"\r")
-            with open(target_path, "a", encoding="utf-8") as f:
-                if needs_leading_newline:
-                    f.write("\n")
-                f.write(text)
+            target_path = self._write_text(path, content, append=True)
             return f"【文本文件追加成功】{target_path}"
         except Exception as e:
             return f"【文本文件追加失败】{str(e)}"
@@ -656,7 +704,8 @@ class ScreenshotWindowTool(BaseTool):
 
 
 class ObserveWindowTool(BaseTool):
-    def __init__(self):
+    def __init__(self, vision_service_provider=None):
+        self.vision_service_provider = vision_service_provider
         description = (
             "观察指定 Windows 可见窗口：先截取窗口 PNG，再调用视觉模型分析窗口状态。"
             "必须提供 window_title；按标题包含关系匹配第一个可见窗口。"
@@ -726,6 +775,7 @@ class ObserveWindowTool(BaseTool):
         return fallback
 
     def execute(self, window_title: str = "", mode: str = "observer", context: str = "General", **kwargs):
+        owned_vision = None
         title_query = (window_title or "").strip()
         if not title_query:
             return "【窗口观察失败】缺少 window_title；观察窗口必须指定明确的窗口标题关键字。"
@@ -751,7 +801,9 @@ class ObserveWindowTool(BaseTool):
             with open(screenshot_path, "rb") as image_file:
                 image_bytes = image_file.read()
 
-            vision = VisionService()
+            vision = self.vision_service_provider() if self.vision_service_provider else VisionService()
+            if self.vision_service_provider is None:
+                owned_vision = vision
             game_context = {"name": context_name} if observe_mode == "observer" else None
             pipeline = ObserverPipeline(vision_service=vision)
             result, _ = pipeline.observe(
@@ -773,8 +825,6 @@ class ObserveWindowTool(BaseTool):
 
             if not analysis:
                 return f"【窗口观察失败】视觉模型没有返回分析结果。\n窗口：{matched_title}\n截图路径：{screenshot_path}"
-            if isinstance(analysis, str) and ("失败" in analysis or "API Key" in analysis):
-                return f"【窗口观察失败】视觉识别失败：{analysis}\n窗口：{matched_title}\n截图路径：{screenshot_path}"
 
             return (
                 f"【窗口观察成功】{matched_title}\n"
@@ -787,3 +837,5 @@ class ObserveWindowTool(BaseTool):
             return "【窗口观察失败】当前环境不支持窗口观察（需要 Windows + pywin32 + Pillow + 视觉模型依赖）。"
         except Exception as e:
             return f"【窗口观察失败】{str(e)}"
+        finally:
+            close_service(owned_vision)

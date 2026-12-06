@@ -4,7 +4,15 @@ from dataclasses import dataclass, field
 import json
 import random
 import time
+import inspect
+import threading
+from pathlib import Path
 from typing import Any, Optional
+from dataclasses import replace
+from core.runtime import ExecutionCancelled, check_cancelled
+from core.service_errors import ServiceError, service_error
+
+CHANGE_POLICY = json.loads((Path(__file__).resolve().parents[1] / 'shared' / 'observer-policy.json').read_text(encoding='utf-8'))
 
 
 VALID_CATEGORIES = {"IGNORE", "NOTICE", "SOFTSPEAK", "SPEAK"}
@@ -19,6 +27,7 @@ class ObservationRequest:
     source_type: str = "screen"
     source_title: str = ""
     previous_context: Optional[str] = None
+    source_id: str = ""
 
 
 @dataclass
@@ -32,6 +41,7 @@ class ObservationResult:
     message: str = ""
     raw: str = ""
     error_type: Optional[str] = None
+    retryable: bool = False
     skipped: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -47,6 +57,7 @@ class ObservationResult:
         }
         if self.error_type:
             data["error_type"] = self.error_type
+            data["retryable"] = self.retryable
         return data
 
 
@@ -60,6 +71,10 @@ class ObserverState:
     """Runtime state for passive observation speech budget and context."""
 
     def __init__(self):
+        self._lock = threading.RLock()
+        self.generation = 0
+        self.previous_context = None
+        self.context_source = None
         self.last_speak_time = 0
         self.last_soft_speak_time = 0
         self.speak_history = []
@@ -104,6 +119,13 @@ class ObserverState:
         self.last_soft_speak_time = 0
         self.speak_history = []
 
+    def reset_context(self):
+        with self._lock:
+            self.generation += 1
+            self.previous_context = None
+            self.context_source = None
+            self.soft_context = dict(current_activity='', since=0, last_update=0, observation_count=0)
+
     def should_speak(self, category: str, current_time: float) -> bool:
         category = (category or "IGNORE").upper()
         if category == "IGNORE":
@@ -137,17 +159,11 @@ class ObserverChangeDetector:
         self.last_trigger_time = 0
         self.last_trigger_level = ""
         self.sustained_start = 0
-        self.analysis_width = 160
-        self.analysis_height = 90
-        self.pixel_diff_threshold = 25
-        self.change_light = 0.003
-        self.change_medium = 0.01
-        self.change_strong = 0.03
-        self.stable_frames = 2
-        self.min_interval = 2.5
-        self.strong_min_interval = 0.8
-        self.debounce = 1.5
-        self.max_wait = 6.0
+        for key in ('analysis_width', 'analysis_height', 'pixel_diff_threshold',
+                    'change_light', 'change_medium', 'change_strong', 'stable_frames'):
+            setattr(self, key, CHANGE_POLICY[key])
+        for key in ('min_interval', 'strong_min_interval', 'debounce', 'max_wait'):
+            setattr(self, key, CHANGE_POLICY[key + '_ms'] / 1000)
 
     def _decode_gray(self, image_bytes: bytes):
         import cv2
@@ -175,12 +191,16 @@ class ObserverChangeDetector:
         return "idle"
 
     def should_trigger(self, image_bytes: bytes, now_ts: float) -> bool:
-        import cv2
-        import numpy as np
-
-        gray = self._decode_gray(image_bytes)
+        try:
+            import cv2
+            import numpy as np
+            gray = self._decode_gray(image_bytes)
+        except ImportError:
+            raise ServiceError('observer', 'decoder_unavailable') from None
+        except Exception:
+            raise ServiceError('observer', 'invalid_image') from None
         if gray is None:
-            return True
+            raise ServiceError('observer', 'invalid_image')
         if self.prev_gray is None:
             self.prev_gray = gray
             return False
@@ -258,7 +278,7 @@ class ObserverPolicy:
         if not observer_state:
             return ObservationDecision("return", "Observation ready")
 
-        current_time = now_ts if now_ts is not None else time.time()
+        current_time = now_ts if now_ts is not None else time.monotonic()
         category = (result.category or "IGNORE").upper()
         observer_state.update_soft_context(result.description, current_time)
 
@@ -292,10 +312,31 @@ class ObserverPipeline:
         apply_change_filter: bool = True,
         use_policy: bool = True,
     ) -> tuple[ObservationResult, ObservationDecision]:
-        current_time = now_ts if now_ts is not None else time.time()
+        current_time = now_ts if now_ts is not None else time.monotonic()
+        check_cancelled()
+        source = (request.source_type, request.source_title[:300], request.source_id[:300],
+                  str((request.game_context or {}).get('name', 'General'))[:100], id(self.vision_service))
+        generation = None
+        if observer_state is not None:
+            with observer_state._lock:
+                if observer_state.context_source != source:
+                    observer_state.reset_context()
+                    observer_state.context_source = source
+                    if self.change_detector is not None:
+                        self.change_detector.prev_gray = None
+                generation = observer_state.generation
+                request = replace(request, previous_context=observer_state.previous_context)
 
         if apply_change_filter and self.change_detector:
-            if not self.change_detector.should_trigger(request.image_bytes, current_time):
+            try:
+                trigger = self.change_detector.should_trigger(request.image_bytes, current_time)
+            except Exception as exc:
+                error = service_error('observer', exc)
+                result = ObservationResult(ok=False, source_type=request.source_type,
+                    source_title=request.source_title, message=error.message,
+                    error_type=error.error_type, retryable=error.retryable, decision='error')
+                return result, ObservationDecision('error', result.message)
+            if not trigger:
                 result = ObservationResult(
                     ok=True,
                     source_type=request.source_type,
@@ -307,6 +348,18 @@ class ObserverPipeline:
                 return result, ObservationDecision("skip", result.message)
 
         result = self.analyze(request)
+        check_cancelled()
+        if observer_state is not None:
+            with observer_state._lock:
+                if observer_state.generation != generation or observer_state.context_source != source:
+                    result = ObservationResult(ok=True, skipped=True, decision='skip', message='Obsolete observation discarded')
+                    return result, ObservationDecision('skip', result.message)
+                if result.ok:
+                    observer_state.previous_context = result.description[:1000]
+                if use_policy:
+                    decision = self.policy.decide(result, observer_state, current_time)
+                    result.decision = decision.action
+                    return result, decision
         if not use_policy:
             result.decision = "return" if result.ok else "error"
             return result, ObservationDecision(result.decision, result.message)
@@ -317,27 +370,25 @@ class ObserverPipeline:
 
     def analyze(self, request: ObservationRequest) -> ObservationResult:
         try:
-            raw = self.vision_service.analyze_image(
-                request.image_bytes,
-                request.mime_type,
-                mode=request.mode,
-                game_context=request.game_context if request.mode == "observer" else None,
-                previous_context=request.previous_context,
-            )
-        except TypeError:
-            raw = self.vision_service.analyze_image(
-                request.image_bytes,
-                request.mime_type,
-                mode=request.mode,
-                game_context=request.game_context if request.mode == "observer" else None,
-            )
+            if self.vision_service is None:
+                raise ServiceError('vision', 'not_configured')
+            method = self.vision_service.analyze_image
+            kwargs = dict(mode=request.mode, game_context=request.game_context if request.mode == 'observer' else None)
+            parameters = inspect.signature(method).parameters
+            if 'previous_context' in parameters or any(p.kind == p.VAR_KEYWORD for p in parameters.values()):
+                kwargs['previous_context'] = request.previous_context
+            raw = method(request.image_bytes, request.mime_type, **kwargs)
+        except ExecutionCancelled:
+            raise
         except Exception as exc:
+            error = service_error('vision', exc)
             return ObservationResult(
                 ok=False,
                 source_type=request.source_type,
                 source_title=request.source_title,
-                message=f"Vision analysis failed: {exc}",
-                error_type="vision_exception",
+                message=error.message,
+                error_type=error.error_type,
+                retryable=error.retryable,
             )
 
         if not raw:
@@ -350,15 +401,6 @@ class ObserverPipeline:
             )
 
         raw_text = str(raw)
-        if self._looks_like_failure(raw_text):
-            return ObservationResult(
-                ok=False,
-                source_type=request.source_type,
-                source_title=request.source_title,
-                raw=raw_text,
-                message=raw_text,
-                error_type="vision_error",
-            )
 
         if request.mode != "observer":
             return ObservationResult(
@@ -373,6 +415,8 @@ class ObserverPipeline:
 
         try:
             data = json.loads(self._clean_json(raw_text))
+            if not isinstance(data, dict):
+                raise json.JSONDecodeError('Expected an object', raw_text, 0)
         except json.JSONDecodeError:
             return ObservationResult(
                 ok=False,
@@ -416,13 +460,3 @@ class ObserverPipeline:
             cleaned = cleaned.replace("```JSON", "", 1)
             cleaned = cleaned.replace("```", "")
         return cleaned.strip()
-
-    def _looks_like_failure(self, text: str) -> bool:
-        lowered = text.lower()
-        return (
-            "api key" in lowered
-            or "failed" in lowered
-            or "error" in lowered
-            or "失败" in text
-            or "澶辫触" in text
-        )

@@ -1,155 +1,181 @@
+"""Optional local knowledge index. Corpus uploads require explicit build_index()."""
 import json
 import os
 import pickle
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any, Dict, List
+
 import numpy as np
-from typing import List, Dict, Any
-from config import config
 from openai import OpenAI
 
+from config import config
+from core.retrieval import clamp_limit, normalize_query
+
+
 class RAGService:
-    def __init__(self, knowledge_name: str = "terraria"):
+    def __init__(self, knowledge_name="terraria", *, base_dir=None, client=None,
+                 batch_size=32, batch_chars=12000):
+        if not knowledge_name or Path(knowledge_name).name != knowledge_name or knowledge_name in {".", ".."}:
+            raise ValueError("knowledge_name must be a directory name")
         self.knowledge_name = knowledge_name
-        self.base_dir = os.path.join("data", "knowledge_base", knowledge_name)
+        self.base_dir = str(Path(base_dir) if base_dir is not None else
+                            Path(config.PROJECT_ROOT) / "data" / "knowledge_base" / knowledge_name)
         self.raw_data_path = os.path.join(self.base_dir, "raw_data.json")
         self.index_path = os.path.join(self.base_dir, "knowledge_index.pkl")
-        
-        self.client = OpenAI(
-            api_key=config.EMBEDDING_API_KEY, 
-            base_url=config.EMBEDDING_BASE_URL
-        )
+        self.client = client
         self.embedding_model = config.EMBEDDING_MODEL_ID
-        
-        self.chunks: List[Dict[str, Any]] = []
-        self.embeddings: Any = None
-        
+        self.batch_size = max(1, min(64, int(batch_size)))
+        self.batch_chars = max(128, min(32000, int(batch_chars)))
+        self._snapshot = ([], None)
+        self._build_lock = threading.RLock()
+        self.last_error = None
         self._load_or_build_index()
 
+    @property
+    def chunks(self):
+        return self._snapshot[0]
+
+    @property
+    def embeddings(self):
+        return self._snapshot[1]
+
+    @staticmethod
+    def _validate_vectors(vectors, count):
+        array = np.asarray(vectors, dtype="float32")
+        if (array.ndim != 2 or len(array) != count or array.shape[1] == 0
+                or not np.isfinite(array).all() or np.any(np.linalg.norm(array, axis=1) == 0)):
+            raise ValueError("invalid embedding response")
+        return array
+
     def _load_or_build_index(self):
-        """加载索引，如果不存在则构建"""
-        if os.path.exists(self.index_path):
-            print(f"[RAG] Loading index from {self.index_path}...")
-            with open(self.index_path, 'rb') as f:
-                data = pickle.load(f)
-                self.chunks = data["chunks"]
-                self.embeddings = data["embeddings"]
-        else:
-            print(f"[RAG] Index not found. Building from {self.raw_data_path}...")
-            self.build_index()
+        # Keep the legacy entry point, but startup never builds/uploads data.
+        if not os.path.exists(self.index_path):
+            return
+        try:
+            # Compatibility: this file is a trusted local artifact, never an upload.
+            with open(self.index_path, "rb") as handle:
+                data = pickle.load(handle)
+            chunks = data["chunks"]
+            if not isinstance(chunks, list) or not chunks or any(
+                not isinstance(c, dict) or not isinstance(c.get("text"), str)
+                or not isinstance(c.get("metadata"), dict) for c in chunks
+            ):
+                raise ValueError("invalid index")
+            vectors = self._validate_vectors(data["embeddings"], len(chunks))
+            self._snapshot = (chunks, vectors)
+        except Exception:
+            self.last_error = "invalid_index"
+
+    def _embed(self, texts):
+        if self.client is None:
+            self.client = OpenAI(api_key=config.EMBEDDING_API_KEY,
+                                 base_url=config.EMBEDDING_BASE_URL,
+                                 timeout=30.0, max_retries=0)
+        response = self.client.embeddings.create(input=texts, model=self.embedding_model)
+        rows = list(response.data)
+        indices = [row.index for row in rows]
+        if sorted(indices) != list(range(len(texts))):
+            raise ValueError("invalid embedding indices")
+        vectors = [row.embedding for row in sorted(rows, key=lambda row: row.index)]
+        return self._validate_vectors(vectors, len(texts))
+
+    def _chunks_from_corpus(self, raw):
+        if not isinstance(raw, list):
+            raise ValueError("corpus must be a list")
+        chunks, texts = [], []
+        for page in raw:
+            title = str(page["title"])[:128]
+            url = str(page.get("url", ""))[:2048]
+            for section in page["sections"]:
+                heading = str(section.get("heading", ""))[:128]
+                content = section["content"]
+                if not isinstance(content, str):
+                    raise ValueError("section content must be text")
+                # Leave enough space for title/heading even with a small test budget.
+                prefix = f"{title} - {heading}: "[:self.batch_chars // 2]
+                size = min(2000, self.batch_chars - len(prefix))
+                for start in range(0, len(content), size):
+                    text = content[start:start + size]
+                    chunks.append({"text": text, "metadata": {
+                        "source": title, "section": heading, "url": url}})
+                    texts.append(prefix + text)
+        return chunks, texts
 
     def build_index(self):
-        """从 raw_data.json 构建索引"""
-        if not os.path.exists(self.raw_data_path):
-            print(f"[RAG] Warning: Raw data not found at {self.raw_data_path}")
-            return
-
-        with open(self.raw_data_path, 'r', encoding='utf-8') as f:
-            raw_data = json.load(f)
-
-        chunks: List[Dict[str, Any]] = []
-        texts_to_embed: List[str] = []
-
-        # 1. 切分 Chunks
-        for page in raw_data:
-            page_title = page["title"]
-            page_url = page["url"]
-            
-            for section in page["sections"]:
-                heading = section["heading"]
-                content = section["content"]
-                
-                # 简单切分：如果段落太长，可以进一步切分（这里暂略，假设段落适中）
-                # 构造包含丰富上下文的文本用于 Embedding
-                embed_text = f"{page_title} - {heading}: {content}"
-                
-                chunk = {
-                    "text": content,
-                    "metadata": {
-                        "source": page_title,
-                        "section": heading,
-                        "url": page_url
-                    }
-                }
-                chunks.append(chunk)
-                texts_to_embed.append(embed_text)
-
-        if not chunks:
-            print("[RAG] No chunks to index.")
-            return
-
-        # 2. 计算 Embeddings (批量)
-        print(f"[RAG] Embedding {len(chunks)} chunks...")
-        try:
-            # 注意：如果数据量大，需要分批调用。这里假设量小。
-            response = self.client.embeddings.create(
-                input=texts_to_embed,
-                model=self.embedding_model
-            )
-            embeddings = [data.embedding for data in response.data]
-            
-            # 转为 numpy 数组
-            self.chunks = chunks
-            self.embeddings = np.array(embeddings).astype('float32')
-            
-            # 3. 保存索引
-            with open(self.index_path, 'wb') as f:
-                pickle.dump({
-                    "chunks": self.chunks,
-                    "embeddings": self.embeddings
-                }, f)
-            print(f"[RAG] Index saved to {self.index_path}")
-            
-        except Exception as e:
-            print(f"[RAG] Error building index: {e}")
+        """Explicit corpus upload; publish only a validated complete snapshot."""
+        with self._build_lock:
+            temporary_path = None
+            try:
+                if not os.path.exists(self.raw_data_path):
+                    self.last_error = "raw_data_missing"
+                    return False
+                with open(self.raw_data_path, "r", encoding="utf-8") as handle:
+                    chunks, texts = self._chunks_from_corpus(json.load(handle))
+                if not chunks:
+                    self.last_error = "empty_corpus"
+                    return False
+                batches = []
+                batch, chars = [], 0
+                for text in texts:
+                    if batch and (len(batch) >= self.batch_size or chars + len(text) > self.batch_chars):
+                        batches.append(batch)
+                        batch, chars = [], 0
+                    batch.append(text)
+                    chars += len(text)
+                if batch:
+                    batches.append(batch)
+                vectors = [self._embed(batch) for batch in batches]
+                matrix = self._validate_vectors(np.concatenate(vectors, axis=0), len(chunks))
+                os.makedirs(self.base_dir, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="wb", dir=self.base_dir, suffix=".tmp",
+                                                 delete=False) as handle:
+                    temporary_path = handle.name
+                    pickle.dump({"chunks": chunks, "embeddings": matrix}, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary_path, self.index_path)
+                temporary_path = None
+                self._snapshot = (chunks, matrix)
+                self.last_error = None
+                return True
+            except Exception:
+                self.last_error = "index_build_failed"
+                print("[RAG] Index build failed; previous snapshot retained.")
+                return False
+            finally:
+                if temporary_path and os.path.exists(temporary_path):
+                    try:
+                        os.unlink(temporary_path)
+                    except OSError:
+                        print("[RAG] Temporary index cleanup failed.")
 
     def search(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
-        """检索相关知识"""
-        if self.embeddings is None or len(self.chunks) == 0:
+        chunks, vectors = self._snapshot
+        if vectors is None or not chunks:
             return []
-
         try:
-            # 1. 计算 Query Embedding
-            response = self.client.embeddings.create(
-                input=[query],
-                model=self.embedding_model
-            )
-            query_vec = np.array(response.data[0].embedding).astype('float32')
-            
-            # 2. 计算余弦相似度
-            # Cosine Similarity = (A . B) / (|A| * |B|)
-            # OpenAI embeddings are normalized to length 1, so dot product is enough
-            scores = np.dot(self.embeddings, query_vec)
-            
-            # 3. 获取 Top K
-            top_indices = np.argsort(scores)[::-1][:top_k]
-            
-            results = []
-            for idx in top_indices:
-                score = scores[idx]
-                if score < 0.3: # 阈值过滤，避免不相关的噪音
-                    continue
-                    
-                chunk = self.chunks[idx]
-                results.append({
-                    "text": chunk["text"],
-                    "metadata": chunk["metadata"],
-                    "score": float(score)
-                })
-                
+            query = normalize_query(query, 1000)
+            query_vector = self._embed([query])[0]
+            # Work for legacy providers whose embeddings are not normalized.
+            scores = np.dot(vectors, query_vector) / (
+                np.linalg.norm(vectors, axis=1) * np.linalg.norm(query_vector))
+            indices = np.argsort(scores)[::-1][:clamp_limit(top_k, 3, 10)]
+            results = [{"text": chunks[i]["text"], "metadata": chunks[i]["metadata"],
+                        "score": float(scores[i])} for i in indices if scores[i] >= 0.3]
+            self.last_error = None
             return results
-            
-        except Exception as e:
-            print(f"[RAG] Search error: {e}")
+        except Exception:
+            self.last_error = "knowledge_search_failed"
             return []
 
     def format_results(self, results: List[Dict[str, Any]]) -> str:
-        """将检索结果格式化为 Prompt 文本"""
         if not results:
             return ""
-            
         lines = ["【知识库参考信息】"]
-        for i, res in enumerate(results, 1):
-            meta = res["metadata"]
-            lines.append(f"{i}. 来源: {meta['source']} > {meta['section']}")
-            lines.append(f"   内容: {res['text']}")
-        
+        for i, result in enumerate(results, 1):
+            meta = result["metadata"]
+            lines.append(f"{i}. 来源: {meta.get('source', '')} > {meta.get('section', '')}")
+            lines.append(f"   内容: {result['text']}")
         return "\n".join(lines)
