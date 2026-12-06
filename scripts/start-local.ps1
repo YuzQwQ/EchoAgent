@@ -1,6 +1,7 @@
 param([switch]$Direct)
 
 $ErrorActionPreference = 'Stop'
+Write-Host '[Echo] Checking local runtimes...'
 
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $pythonPath = if ($env:ECHO_PYTHON) { $env:ECHO_PYTHON } else { Join-Path $projectRoot '.venv/Scripts/python.exe' }
@@ -39,7 +40,8 @@ try {
         & $npmPath run launcher:start
     }
     else {
-        & $nodePath (Join-Path $projectRoot 'scripts/start-launcher.cjs')
+        Write-Host '[Echo] Starting the control window; this console closes when it is ready.'
+        & $nodePath (Join-Path $projectRoot 'scripts/start-launcher.cjs') --detach
     }
     if ($LASTEXITCODE -ne 0) {
         throw "Echo launcher exited with code $LASTEXITCODE."

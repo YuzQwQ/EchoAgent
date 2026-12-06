@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 const allowed = new Set([
   "snapshot",
+  "ready",
+  "startup-error",
   "start",
   "stop",
   "restart-backend",

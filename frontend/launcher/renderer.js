@@ -170,5 +170,9 @@ api
     logs = result.logs;
     renderState(result.state);
     renderLogs();
+    return api.invoke("ready");
   })
-  .catch((error) => showError(error.message));
+  .catch((error) => {
+    showError(error.message);
+    api.invoke("startup-error").catch(() => {});
+  });

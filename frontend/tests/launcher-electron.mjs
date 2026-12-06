@@ -87,6 +87,14 @@ async function start(mode) {
     new URL(desktop.url()).searchParams.get("server"),
     `http://127.0.0.1:${apiPort}`,
   );
+  // The business window can cover/minimize the controller during restart.
+  // Bring only our test controller forward before collecting visual evidence.
+  await app.evaluate(({ BrowserWindow }) => {
+    const controllerWindow = BrowserWindow.getAllWindows()[0];
+    if (controllerWindow.isMinimized()) controllerWindow.restore();
+    controllerWindow.show();
+    controllerWindow.focus();
+  });
   await page.screenshot({ path: path.join(output, `${mode}.png`) });
   console.log(`${mode}: backend, renderer, preload and WebSocket ready`);
   return desktop;

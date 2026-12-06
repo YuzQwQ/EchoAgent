@@ -4,6 +4,21 @@ Provide a stable local source launcher for Echo development and everyday use, wi
 
 ## ADDED Requirements
 
+### Requirement: Double-click bootstrap reports bounded window readiness
+The double-click entry SHALL report startup progress and wait at most 30 seconds for renderer initialization after spawning the control process. Only after the trusted renderer has rendered its initial state SHALL the window show and focus and the bootstrap console exit successfully, leaving the control process independent. Failure SHALL remain visible and clean up only the newly spawned unready process tree. Foreground CLI use SHALL remain supported.
+
+#### Scenario: Control renderer is ready
+- **WHEN** the trusted renderer completes its initial state render
+- **THEN** the control window shows and focuses, the double-click console exits and the control window continues independently
+
+#### Scenario: Process exits early or never initializes
+- **WHEN** the spawned process exits before readiness, reports initialization failure or times out
+- **THEN** the entry reports failure, retains a readable console error and cleans up its unready child without affecting an existing launcher
+
+#### Scenario: An existing launcher is reused
+- **WHEN** the control process cannot acquire the single instance lock
+- **THEN** it reports reuse, requests focus for the existing window and lets the new bootstrap exit successfully
+
 ### Requirement: Stable source entry and selectable modes
 The launcher SHALL provide a double-click Windows entry and selectable development and local modes without requiring distribution packaging. It MUST resolve the project directory independently of the caller's working directory.
 

@@ -1,12 +1,16 @@
 # Echo 开发启动器
 
-双击项目根目录的 `Start-Echo.cmd`，或运行：
+双击项目根目录的 `Start-Echo.cmd`，或在项目根目录运行以下命令。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File D:\develop\Echo\EchoAgent\scripts\start-local.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-local.ps1
 ```
 
-入口根据自身位置定位项目，可从其他目录或桌面快捷方式启动，无需制作安装包。控制窗口与 Echo 桌面分别运行；窗口关闭会停止本次启动器创建的进程树。旧的直接启动方式仍可使用 `scripts/start-local.ps1 -Direct`。
+入口根据自身位置定位项目，可从其他目录或桌面快捷方式启动，无需制作安装包。命令行会显示检查环境和启动进度；界面完成初始渲染后显示并聚焦，入口命令行自动结束，控制窗口独立保留。控制窗口与 Echo 桌面分别运行；控制窗口关闭会停止本次启动器创建的服务进程树。旧的直接启动方式仍可使用 `scripts/start-local.ps1 -Direct`。
+
+Electron 创建后最多等待 30 秒确认界面就绪。启动失败、提前退出或超时会显示错误并暂停命令行；不会把“进程创建成功”误报为“窗口可用”。再次双击会激活现有控制窗口，新的入口正常结束。
+
+如果看不到窗口，请等待命令行给出就绪或错误状态。需要保留前台诊断时，在项目目录执行 `npm run dev:launcher`；它会持续连接控制进程并显示错误，方便区分运行时缺失和界面加载失败。
 
 ## 运行模式
 

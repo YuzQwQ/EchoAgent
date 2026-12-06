@@ -1,6 +1,6 @@
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +25,25 @@ const env = {
   ),
 };
 delete env.ELECTRON_RUN_AS_NODE;
+const explorerEnvironment = process.argv.includes("--explorer-env");
+if (explorerEnvironment) {
+  const originalPath = execFileSync(
+    path.join(
+      process.env.SystemRoot,
+      "System32/WindowsPowerShell/v1.0/powershell.exe",
+    ),
+    [
+      "-NoProfile",
+      "-Command",
+      "[Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User')",
+    ],
+    { encoding: "utf8", windowsHide: true },
+  ).trim();
+  env.PATH = originalPath;
+  delete env.ECHO_NODE;
+  delete env.ECHO_PYTHON;
+  delete env.ECHO_NPM_CLI;
+}
 const child = spawn(
   "cmd.exe",
   ["/d", "/c", path.join(root, "Start-Echo.cmd")],
@@ -42,11 +61,15 @@ child.stdout.on("data", (chunk) => {
 child.stderr.on("data", (chunk) => {
   output += chunk;
 });
-const exited = new Promise((resolve) => child.once("close", resolve));
+// Native GUI descendants can inherit OS pipe handles; process exit is the
+// bootstrap lifecycle boundary, not EOF from every inherited stdout handle.
+const exited = new Promise((resolve) => child.once("exit", resolve));
 let browser;
+let page;
 try {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (child.exitCode !== null) throw new Error(`Entry exited: ${output}`);
+    if (child.exitCode !== null && child.exitCode !== 0)
+      throw new Error(`Entry exited: ${output}`);
     if (
       (await request(`http://127.0.0.1:${port}/json/version`))?.status === 200
     )
@@ -54,31 +77,92 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-  const page = browser.contexts()[0].pages()[0];
+  page = browser.contexts()[0].pages()[0];
   await page.locator("h1").waitFor();
   const snapshot = await page.evaluate(() =>
     window.echoLauncher.invoke("snapshot"),
   );
   assert.equal(snapshot.state.root, root);
   assert.equal(await page.evaluate(() => typeof window.require), "undefined");
+  const code = await Promise.race([
+    exited,
+    new Promise((_, reject) =>
+      setTimeout(
+        () =>
+          reject(
+            new Error(
+              `Bootstrap did not exit (code=${child.exitCode}): ${output}`,
+            ),
+          ),
+        15000,
+      ).unref(),
+    ),
+  ]);
+  assert.equal(code, 0, output);
+  child.stdout.destroy();
+  child.stderr.destroy();
+  assert.match(output, /Checking local runtimes/);
+  assert.match(output, /Control window ready/);
+  assert.equal(
+    page.isClosed(),
+    false,
+    "control window must survive the CMD/PowerShell/Node bootstrap",
+  );
+  assert.equal(await page.evaluate(() => document.visibilityState), "visible");
+
+  const second = spawn(
+    "cmd.exe",
+    ["/d", "/c", path.join(root, "Start-Echo.cmd")],
+    {
+      cwd: os.tmpdir(),
+      env,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let reusedOutput = "";
+  second.stdout.on("data", (chunk) => {
+    reusedOutput += chunk;
+  });
+  second.stderr.on("data", (chunk) => {
+    reusedOutput += chunk;
+  });
+  try {
+    const secondCode = await Promise.race([
+      new Promise((resolve) => second.once("exit", resolve)),
+      new Promise((_, reject) =>
+        setTimeout(
+          () => reject(new Error("Second launch did not exit")),
+          15000,
+        ).unref(),
+      ),
+    ]);
+    assert.equal(secondCode, 0, reusedOutput);
+    assert.match(reusedOutput, /Existing launcher activated/);
+    assert.equal(page.isClosed(), false);
+    await page.locator("h1").waitFor();
+  } finally {
+    if (second.exitCode === null) await killTree(second);
+    second.stdout.destroy();
+    second.stderr.destroy();
+  }
   await page.screenshot({
     path: path.join(root, "output/launcher-smoke/entry.png"),
   });
   await page.evaluate(() => window.close());
   await browser.close();
   browser = null;
-  const code = await Promise.race([
-    exited,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("Entry did not exit")), 15000).unref(),
-    ),
-  ]);
-  assert.equal(code, 0, output);
+  for (let i = 0; i < 50 && !(await isPortFree(port)); i++)
+    await new Promise((resolve) => setTimeout(resolve, 100));
   assert.ok(await isPortFree(port));
   console.log(
-    "Start-Echo.cmd -> PowerShell -> Node -> control window passed from an external working directory.",
+    `Start-Echo.cmd readiness, console exit, independent window and single-instance reuse passed (${explorerEnvironment ? "Explorer PATH" : "configured PATH"}).`,
   );
 } finally {
-  if (browser) await browser.close();
+  if (browser) {
+    if (page && !page.isClosed())
+      await page.evaluate(() => window.close()).catch(() => {});
+    await browser.close();
+  }
   if (child.exitCode === null) await killTree(child);
 }
