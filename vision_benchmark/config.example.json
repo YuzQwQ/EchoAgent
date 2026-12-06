@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "timeout_seconds": 20.0,
+  "models": {
+    "qwen3-vl-4b": {
+      "checkpoint": "Qwen/Qwen3-VL-4B-Instruct",
+      "revision": null,
+      "endpoint": null,
+      "served_model": null,
+      "quantization": null,
+      "runtime": null,
+      "backend": null,
+      "backend_version": null,
+      "context_tokens": null,
+      "max_output_tokens": null,
+      "preprocessing": null
+    },
+    "kv-ground-4b": { "checkpoint": "vocaela/KV-Ground-4B-BaseQw3vl" },
+    "ui-tars-7b": { "checkpoint": "ByteDance-Seed/UI-TARS-1.5-7B" },
+    "gui-owl-4b": { "checkpoint": "mPLUG/GUI-Owl-1.5-4B-Instruct" }
+  }
+}

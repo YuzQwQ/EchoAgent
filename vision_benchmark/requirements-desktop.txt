@@ -1,0 +1,2 @@
+# Optional own-window admission, installed only in the isolated model runtime.
+pywin32==312

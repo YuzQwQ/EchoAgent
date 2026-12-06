@@ -1,0 +1,2 @@
+# Optional explicit NF4 deployment only; do not upgrade the pinned Torch/Transformers stack.
+bitsandbytes==0.50.2

@@ -1,0 +1,13 @@
+{
+  "checkpoint": "vocaela/KV-Ground-4B-BaseQw3vl",
+  "revision": "94664747018792962d0922577e08f203a19add97",
+  "model_directory": "D:/develop/model/KV-Ground-4B-BaseQw3vl",
+  "served_model": "kv-ground-4b-qwen3-vl",
+  "dtype": "bfloat16",
+  "attention": "sdpa",
+  "context_tokens": 4096,
+  "max_new_tokens": 128,
+  "min_pixels": 65536,
+  "max_pixels": 1048576,
+  "seed": 0
+}

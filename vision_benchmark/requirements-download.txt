@@ -1,0 +1,3 @@
+# Optional explicit download transport; isolated D:/develop/model/echo-vision/runtime only.
+huggingface-hub==0.36.2
+hf-xet==1.7.0

@@ -1,0 +1,14 @@
+{
+  "checkpoint": "ByteDance-Seed/UI-TARS-1.5-7B",
+  "revision": "683d002dd99d8f95104d31e70391a39348857f4e",
+  "model_directory": "D:/develop/model/UI-TARS-1.5-7B",
+  "served_model": "ui-tars-1.5-7b-nf4",
+  "dtype": "bfloat16",
+  "attention": "sdpa",
+  "quantization": "bnb-nf4",
+  "context_tokens": 4096,
+  "max_new_tokens": 512,
+  "min_pixels": 65536,
+  "max_pixels": 1048576,
+  "seed": 0
+}
