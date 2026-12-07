@@ -1,6 +1,7 @@
 import types
 import unittest
 from dataclasses import FrozenInstanceError
+from unittest import mock
 
 from config import config
 from core.agent import EchoAgent
@@ -161,11 +162,18 @@ def _tool_response(name, arguments, call_id="call_1"):
 
 
 class AgentRuntimeCharacterizationTests(unittest.TestCase):
-    def _registered_agent(self):
+    def _registered_agent(self, legacy_desktop_tools=True):
         agent = EchoAgent.__new__(EchoAgent)
         agent.tools = ToolRegistry()
-        agent._register_core_tools()
+        with mock.patch.object(config, 'LEGACY_DESKTOP_READ_TOOLS_ENABLED', legacy_desktop_tools):
+            agent._register_core_tools()
         return agent
+
+    def test_scoped_observation_default_keeps_legacy_window_tools_unavailable(self):
+        agent = self._registered_agent(legacy_desktop_tools=False)
+        names = {item['name'] for item in agent.tools.get_catalog()}
+        self.assertTrue(names.isdisjoint({'list_windows', 'screenshot_window', 'observe_window'}))
+        self.assertIn('GetCurrentTime', names)
 
     def _capture_chat_context(
         self,

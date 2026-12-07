@@ -156,9 +156,10 @@ class EchoAgent:
         register(ReadTextFileTool())
         register(CopyToClipboardTool())
         register(ReadClipboardTool())
-        register(ListWindowsTool())
-        register(ScreenshotWindowTool())
-        register(ObserveWindowTool(vision_service_provider=lambda: self.vision))
+        if config.LEGACY_DESKTOP_READ_TOOLS_ENABLED:
+            register(ListWindowsTool())
+            register(ScreenshotWindowTool())
+            register(ObserveWindowTool(vision_service_provider=lambda: self.vision))
         if (
             (config.VISUAL_CONTROL_SINGLE_STEP_ENABLED or config.VISUAL_CONTROL_CONTINUOUS_ENABLED)
             and not config.VISUAL_CONTROL_KILL_SWITCH
@@ -716,7 +717,6 @@ class EchoAgent:
             "明确延续上一轮视觉操作的后续请求也是一次新的单步操作，必须重新创建提议并完成工具链路；不得只回复准备观察、截图或操作。\n"
             "propose_window_action 已经包含窗口截图和视觉分析；不要为了控制任务预先调用 screenshot_window 或 observe_window，也不要重复搜索已经发现的合适工具。\n"
             "用户已经给出明确窗口标题时，propose_window_action 会自行验证标题，不要额外调用 list_windows。\n"
-            "observe_window 只用于用户单纯询问窗口当前显示内容且不要求键鼠控制的情况。\n"
         )
         if getattr(config, "TOOL_DISCOVERY_MODE", "full") == "search":
             cached_tools = sorted(exposed_tool_names.difference({"search_tools"}))

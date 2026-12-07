@@ -256,6 +256,10 @@ class Config:
         "ECHO_TOOL_CONFIRMATION_TIMEOUT_SECONDS", 300, 15, 3600
     )
 
+    LEGACY_DESKTOP_READ_TOOLS_ENABLED = _env_flag(
+        "ECHO_LEGACY_DESKTOP_READ_TOOLS_ENABLED", False
+    )
+
     # Phase-1 visual window control. Both switches must explicitly permit input.
     VISUAL_CONTROL_SINGLE_STEP_ENABLED = _env_flag(
         "ECHO_VISUAL_CONTROL_SINGLE_STEP_ENABLED", False

@@ -6,6 +6,7 @@ import type {
   ControlHistoryEntry,
   ControlLeaseRequest,
   ControlSessionState,
+  ObserverProtocolEvent,
 } from "../types/messages";
 import { normalizeServerAddress } from "./runtimeConfig";
 
@@ -21,6 +22,82 @@ const TICKET_TIMEOUT_MS = 10_000;
 const RECONNECT_DELAY_MS = 3_000;
 
 type Listener = (event: AgentEvent) => void;
+type ObserverListener = (event: ObserverProtocolEvent) => void;
+const OBSERVER_VERSION = 1;
+const OBSERVER_SESSION_ID =
+  /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
+function observerOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length > 2048) return;
+  try {
+    const url = new URL(value);
+    if (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.origin === value
+    )
+      return url.origin;
+  } catch {
+    return;
+  }
+}
+
+function parseObserverEvent(
+  data: Record<string, unknown>,
+): ObserverProtocolEvent | undefined {
+  if (data.version !== OBSERVER_VERSION) return;
+  if (data.type === "observer_capabilities") {
+    if (
+      typeof data.request_id !== "string" ||
+      !OBSERVER_SESSION_ID.test(data.request_id)
+    )
+      return;
+    if (
+      data.available === false &&
+      data.destination === null &&
+      data.revision === null
+    )
+      return {
+        type: data.type,
+        requestId: data.request_id,
+        capabilities: { available: false, destination: null, revision: null },
+      };
+    const destination = observerOrigin(data.destination);
+    const revision = data.revision;
+    if (
+      data.available === true &&
+      destination &&
+      typeof revision === "string" &&
+      revision.length > 0 &&
+      revision.length <= 256
+    )
+      return {
+        type: data.type,
+        requestId: data.request_id,
+        capabilities: { available: true, destination, revision },
+      };
+    return;
+  }
+  const sessionId = data.session_id;
+  if (typeof sessionId !== "string" || !OBSERVER_SESSION_ID.test(sessionId))
+    return;
+  switch (data.type) {
+    case "observer_started":
+    case "observer_stopped":
+      return { type: data.type, sessionId };
+    case "observer_result": {
+      const content = boundedString(data.content, 4000);
+      const category = boundedString(data.category, 40);
+      if (content && category)
+        return { type: data.type, sessionId, content, category };
+      return;
+    }
+    case "observer_error": {
+      const errorType = boundedString(data.error_type, 80);
+      if (errorType) return { type: data.type, sessionId, errorType };
+      return;
+    }
+  }
+}
 
 const CONTROL_STATES = new Set<ControlSessionState>([
   "awaiting_confirmation",
@@ -310,6 +387,7 @@ export class AgentClient {
   private reconnectTimer: number | null = null;
   private manuallyClosed = false;
   private listeners = new Set<Listener>();
+  private observerListeners = new Set<ObserverListener>();
   private textBuffer = "";
   private chunkActive = false;
   private connectionGeneration = 0;
@@ -320,6 +398,11 @@ export class AgentClient {
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  subscribeObserver(listener: ObserverListener): () => void {
+    this.observerListeners.add(listener);
+    return () => this.observerListeners.delete(listener);
   }
 
   private emit(event: AgentEvent): void {
@@ -472,6 +555,12 @@ export class AgentClient {
     return this.socket?.readyState === WebSocket.OPEN;
   }
 
+  connectedServerOrigin(): string | null {
+    if (!this.socket || !this.isConnected()) return null;
+    const url = new URL(this.socket.url);
+    return `${url.protocol === "wss:" ? "https:" : "http:"}//${url.host}`;
+  }
+
   sendText(content: string): boolean {
     return this.send({ type: "text", content, role: "user" });
   }
@@ -509,30 +598,48 @@ export class AgentClient {
     return this.send({ type: "audio", content, enable_tts: enableTts });
   }
 
-  sendObserverFrame(
-    content: string,
-    eventType: string,
-    gameName: string,
-    sourceId?: string,
-  ): boolean {
+  requestObserverCapabilities(requestId: string): boolean {
     return this.send({
-      type: "image",
-      content,
-      mode: "observer",
-      event_type: eventType,
-      game_context: { name: gameName },
-      source_id: sourceId,
+      type: "observer_capabilities",
+      version: OBSERVER_VERSION,
+      request_id: requestId,
     });
   }
 
-  resetObserver(): boolean {
-    return this.send({ type: "observer_reset" });
+  startObserver(sessionId: string, revision: string): boolean {
+    return this.send({
+      type: "observer_start",
+      version: OBSERVER_VERSION,
+      session_id: sessionId,
+      revision,
+    });
+  }
+
+  sendObserverFrame(sessionId: string, content: string): boolean {
+    return this.send({
+      type: "observer_frame",
+      version: OBSERVER_VERSION,
+      session_id: sessionId,
+      content,
+    });
+  }
+
+  stopObserver(sessionId: string): boolean {
+    return this.send({
+      type: "observer_stop",
+      version: OBSERVER_VERSION,
+      session_id: sessionId,
+    });
   }
 
   private send(payload: Record<string, unknown>): boolean {
     if (!this.isConnected()) return false;
-    this.socket!.send(JSON.stringify(payload));
-    return true;
+    try {
+      this.socket!.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private handleMessage(raw: unknown): void {
@@ -554,6 +661,17 @@ export class AgentClient {
       return;
     }
     switch (data.type) {
+      case "observer_capabilities":
+      case "observer_started":
+      case "observer_stopped":
+      case "observer_result":
+      case "observer_error": {
+        const event = parseObserverEvent(data);
+        if (event) {
+          for (const listener of this.observerListeners) listener(event);
+        }
+        break;
+      }
       case "user_input":
         this.emit({ type: "user_input", content: String(data.content || "") });
         break;
@@ -716,6 +834,7 @@ export class AgentClient {
         });
         break;
       default:
+        if (data.type.startsWith("observer_")) break;
         this.emit({
           type: "diagnostic",
           message: `忽略了未知事件：${data.type}`,

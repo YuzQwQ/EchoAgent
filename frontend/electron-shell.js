@@ -1,8 +1,9 @@
-const { app, BrowserWindow, screen, ipcMain, desktopCapturer, dialog } = require('electron');
+const { app, BrowserWindow, screen, ipcMain, desktopCapturer, dialog, powerMonitor } = require('electron');
 const path = require('path');
 const { pathToFileURL } = require('node:url');
 const policy = require('./ipc-policy.cjs');
 const { CaptureController } = require('./capture-controller.cjs');
+const { readWindowInventory } = require('./windows-window-inventory.cjs');
 const { developmentOrigin } = require('./dev-renderer');
 
 function loadRenderer(window, file, query = {}) {
@@ -30,6 +31,7 @@ const captureController = new CaptureController(
     () => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('capture-revoked');
     },
+    readWindowInventory,
 );
 
 function roleWindow(channel) {
@@ -198,7 +200,8 @@ function installIpcHandlers() {
     ipcHandlersInstalled = true;
 
     handleFor('list-capture-sources', async () => captureController.list());
-    handleFor('select-capture-source', async (_event, id) => captureController.select(id));
+    handleFor('select-capture-source', (_event, id, instanceId) => captureController.select(id, instanceId));
+    handleFor('set-capture-source-blocked', (_event, id, instanceId, blocked) => captureController.setBlocked(id, instanceId, blocked));
     handleFor('revoke-capture-source', () => captureController.revoke(false));
 
     onFor('close-app', () => {
@@ -438,6 +441,10 @@ function bootEchoShell({ mode = 'desktop', defaultServerAddress = '', showDevToo
     }
 
     app.whenReady().then(() => {
+        powerMonitor.on('lock-screen', () => captureController.setInhibited('locked', true));
+        powerMonitor.on('unlock-screen', () => captureController.setInhibited('locked', false));
+        powerMonitor.on('suspend', () => captureController.setInhibited('suspended', true));
+        powerMonitor.on('resume', () => captureController.setInhibited('suspended', false));
         createWindow({ mode, defaultServerAddress, showDevTools });
 
         app.on('activate', () => {

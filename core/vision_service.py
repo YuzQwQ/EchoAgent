@@ -1,6 +1,7 @@
 import base64
+import secrets
 from typing import Optional
-from openai import OpenAI
+from openai import DefaultHttpxClient, OpenAI
 from config import config
 from core.service_errors import ServiceError, retry_call
 
@@ -44,6 +45,7 @@ damaged、新生物群系或重要拾取归 SOFTSPEAK；普通跑图/挖掘/建�
 
 class VisionService:
     def __init__(self):
+        self._instance_revision = secrets.token_hex(16)
         self.client = None
         if config.VISION_MODEL_API_KEY:
             self.client = OpenAI(api_key=config.VISION_MODEL_API_KEY,
@@ -57,6 +59,24 @@ class VisionService:
                       previous_context: Optional[str] = None) -> str:
         if self.client is None:
             raise ServiceError('vision', 'not_configured')
+        return self._analyze_image(self.client, self.model, image_data, mime_type, mode,
+                                   game_context, previous_context)
+
+    def analyze_scoped_image(self, image_data: bytes, mime_type: str, mode: str,
+                             game_context: Optional[dict], previous_context: Optional[str],
+                             *, client, base_url: str, api_key: str, model: str, before_dispatch) -> str:
+        # A redirect could resend the image to an origin the user did not approve.
+        with DefaultHttpxClient(
+            follow_redirects=False, event_hooks={'request': [lambda _request: before_dispatch()]},
+        ) as transport:
+            scoped_client = client.with_options(
+                http_client=transport, base_url=base_url, api_key=api_key, max_retries=0,
+            )
+            return self._analyze_image(scoped_client, model, image_data, mime_type, mode,
+                                       game_context, previous_context, before_dispatch=before_dispatch)
+
+    def _analyze_image(self, client, model, image_data, mime_type, mode, game_context,
+                       previous_context, *, before_dispatch=None) -> str:
         if mode == 'observer':
             system, prompt = observer_prompt(game_context, previous_context)
         else:
@@ -64,8 +84,10 @@ class VisionService:
             prompt = '请观察图片，识别文字并描述主要物品、场景或人物，直接输出描述。'
         encoded = base64.b64encode(image_data).decode('ascii')
         def request():
-            response = self.client.chat.completions.create(
-                model=self.model,
+            if before_dispatch is not None:
+                before_dispatch()
+            response = client.chat.completions.create(
+                model=model,
                 messages=[{'role': 'system', 'content': system},
                           {'role': 'user', 'content': [
                               {'type': 'text', 'text': prompt},

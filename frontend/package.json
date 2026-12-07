@@ -1,6 +1,6 @@
 {
   "name": "echo-desktop",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "main": "main.js",
   "scripts": {
     "launcher:control": "node ../scripts/start-launcher.cjs",

@@ -8,8 +8,7 @@ from core.agent import EchoAgent
 from core.tts_service import TTSService
 from core.vision_service import VisionService
 from core.llm_service import LLMService
-from core import observer as observer_core
-from core.observer import ObservationRequest, ObserverPipeline
+from core.scoped_observation import ScopedObservation
 from core.learning import LearningError, LearningStore
 from core.tasks import TaskError, TaskManager
 from core.tools.confirmation import ConfirmationLookupError
@@ -28,7 +27,7 @@ import time
 import threading
 import concurrent.futures
 from contextlib import suppress
-from core.runtime import stream_agent, call_agent, agent_execution
+from core.runtime import stream_agent, agent_execution
 from core.service_errors import ServiceError, service_error, close_service
 from urllib.parse import urlsplit
 from datetime import datetime, timezone
@@ -47,6 +46,11 @@ class _SerializedWebSocket:
     async def send_json(self, payload):
         async with self._send_lock:
             await self._websocket.send_json(payload)
+
+    async def send_json_if(self, payload, predicate):
+        async with self._send_lock:
+            if predicate():
+                await self._websocket.send_json(payload)
 
 def _get_allowed_origins():
     raw = os.getenv("ECHO_CORS_ORIGINS") or os.getenv("CORS_ALLOW_ORIGINS")
@@ -468,110 +472,6 @@ def _decode_image_payload(image_data_str: str) -> tuple[bytes, str]:
     return base64.b64decode(image_data_str), mime_type
 
 
-def _normalize_observer_game_context(message_data: dict) -> dict:
-    game_context = message_data.get("game_context") or {"name": "General"}
-    if not isinstance(game_context, dict):
-        return {"name": "General"}
-    name = str(game_context.get("name") or "General").strip() or "General"
-    return {"name": name}
-
-
-def _build_observer_chat_input(result, decision) -> str:
-    if result.category == "SOFTSPEAK":
-        hint = "请用一句非常简短、自然、像陪在旁边一样的评论回应。"
-    else:
-        hint = "请根据这个视觉事件，用一句简短自然的话回应。"
-    return f"【系统视觉观察】用户屏幕当前显示：{result.description}。{hint}"
-
-
-async def _process_observer_payload(
-    websocket: WebSocket,
-    message_data: dict,
-    image_bytes: bytes,
-    mime_type: str,
-    change_detector,
-    cancel_signal=None,
-    state=None,
-):
-    cancel_signal = cancel_signal or threading.Event()
-    game_context = _normalize_observer_game_context(message_data)
-    source_type = "auto_observe" if message_data.get("type") == "auto_observe" else "screen"
-    source_title = game_context.get("name", "General")
-
-    pipeline = ObserverPipeline(
-        vision_service=vision_service,
-        change_detector=change_detector,
-    )
-    result, decision = await call_agent(agent, lambda: pipeline.observe(
-        ObservationRequest(
-            image_bytes=image_bytes,
-            mime_type=mime_type,
-            mode="observer",
-            game_context=game_context,
-            source_type=source_type,
-            source_title=source_title,
-            source_id=str(message_data.get('source_id') or '')[:300],
-        ),
-        observer_state=state if state is not None else observer_core.ObserverState(),
-        now_ts=time.monotonic(),
-        apply_change_filter=False,
-        use_policy=True,
-    ), cancel_signal)
-
-    if result.skipped:
-        return None
-
-    if not result.ok:
-        print(f"[Observer] Error: {result.error_type} {result.message}")
-        await websocket.send_json(_runtime_trace_event(
-            "observer_error",
-            level="error",
-            message=result.message,
-            source_type=result.source_type,
-            source_title=result.source_title,
-            error_type=result.error_type or "observer_error",
-            retryable=result.retryable,
-        ))
-        await websocket.send_json({'type': 'warning', 'service': 'vision',
-            'error_type': result.error_type, 'retryable': result.retryable, 'content': result.message})
-        return None
-
-    print(f"[Observer] Category: {result.category}, Desc: {result.description}")
-    await websocket.send_json(_runtime_trace_event(
-        "observer_result",
-        message=result.message,
-        category=result.category,
-        decision=decision.action,
-        source_type=result.source_type,
-        source_title=result.source_title,
-        content_preview=result.description,
-    ))
-
-    if decision.action == "speak":
-        print(f"[Observer] Triggering Echo response ({result.category})...")
-        await websocket.send_json(_runtime_trace_event(
-            "observer_speak",
-            message=decision.message,
-            category=result.category,
-            source_type=result.source_type,
-            source_title=result.source_title,
-        ))
-        return _build_observer_chat_input(result, decision)
-
-    if decision.action == "record":
-        await call_agent(agent, lambda: agent.add_observation_to_context(result.description), cancel_signal)
-        print(f"[Observer] Silent observation recorded (Category: {result.category})")
-        await websocket.send_json(_runtime_trace_event(
-            "observer_record",
-            message=decision.message,
-            category=result.category,
-            source_type=result.source_type,
-            source_title=result.source_title,
-            content_preview=result.description,
-        ))
-
-    return None
-
 @app.websocket("/ws/chat")
 async def websocket_endpoint(websocket: WebSocket):
     if not await _require_websocket_access(websocket):
@@ -580,30 +480,24 @@ async def websocket_endpoint(websocket: WebSocket):
     websocket = _SerializedWebSocket(websocket)
     print("WebSocket connected")
     connection_id = secrets.token_urlsafe(18)
-    change_detector = observer_core.ObserverChangeDetector()
-    observer_state = observer_core.ObserverState()
+    scoped_observation = ScopedObservation(websocket, agent, lambda: vision_service)
     connection_loop = asyncio.get_running_loop()
     connection_thread_id = threading.get_ident()
     connection_cancel = threading.Event()
     incoming = asyncio.Queue(maxsize=16)
     handler_task = asyncio.current_task()
     tts_task = None
-    observation_epoch = 0
 
     async def receive_messages():
-        nonlocal observation_epoch
         try:
             while True:
-                data = await websocket.receive_text()
                 try:
-                    packet = json.loads(data)
+                    packet = json.loads(await websocket.receive_text())
                 except (ValueError, TypeError):
-                    packet = None
-                if isinstance(packet, dict) and packet.get('type') == 'observer_reset':
-                    observation_epoch += 1
-                    observer_state.reset_context()
                     continue
-                incoming.put_nowait((data, observation_epoch))
+                if not isinstance(packet, dict) or await scoped_observation.receive(packet):
+                    continue
+                incoming.put_nowait(packet)
         except asyncio.QueueFull:
             await websocket.close(code=1013, reason="Too many pending requests")
         except WebSocketDisconnect:
@@ -611,6 +505,7 @@ async def websocket_endpoint(websocket: WebSocket):
         except Exception:
             pass
         finally:
+            scoped_observation.abort()
             if not connection_cancel.is_set():
                 connection_cancel.set()
                 handler_task.cancel()
@@ -620,17 +515,10 @@ async def websocket_endpoint(websocket: WebSocket):
     try:
         while True:
             # 接收消息
-            data, queued_observation_epoch = await incoming.get()
-            message_data = json.loads(data)
+            message_data = await incoming.get()
             
             user_input = message_data.get("content", "")
-            msg_type = message_data.get("type", "text") # text, image, audio, auto_observe
-            if (msg_type == 'auto_observe' or (msg_type == 'image' and message_data.get('mode') == 'observer')) and queued_observation_epoch != observation_epoch:
-                continue
-            if msg_type == 'observer_reset':
-                observer_state.reset_context()
-                change_detector = observer_core.ObserverChangeDetector()
-                continue
+            msg_type = message_data.get("type", "text") # text, image, audio
             enable_tts = message_data.get("enable_tts", False) # 接收前端开关状态
             allow_behavior_memory = True
             allow_l0 = False
@@ -793,55 +681,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 })
                 continue
 
-            # 用户主动交互，重置冷却时间
-            is_observer_image = msg_type == "image" and message_data.get("mode") == "observer"
-            if msg_type in ["text", "audio"] or (msg_type == "image" and not is_observer_image):
+            if msg_type in ["text", "audio", "image"]:
                 if tts_task is not None and not tts_task.done():
                     tts_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await tts_task
-                observer_state.reset_cooldown()
-
-            # 处理自动观察 (Auto Observe)
-            if msg_type == "auto_observe":
-                try:
-                    image_bytes, mime_type = _decode_image_payload(message_data.get("content", ""))
-                    observe_input = await _process_observer_payload(
-                        websocket,
-                        message_data,
-                        image_bytes,
-                        mime_type,
-                        change_detector,
-                        connection_cancel,
-                        observer_state,
-                    )
-                    if observe_input:
-                        async for chunk in stream_agent(agent, lambda: agent.chat(
-                            observe_input,
-                            allow_behavior_memory=True,
-                            allow_l0=True,
-                            event_sink=queue_trace_event,
-                            confirmation_owner=connection_id,
-                        ), connection_cancel):
-                            await flush_trace_events()
-                            await websocket.send_json({
-                                "type": "chunk",
-                                "content": chunk,
-                                "is_final": False
-                            })
-                            await asyncio.sleep(0.01)
-                        await flush_trace_events()
-                        await websocket.send_json({
-                            "type": "done",
-                            "content": "",
-                            "is_final": True
-                        })
-                    continue
-
-                except Exception as e:
-                    error = service_error('vision', e)
-                    await websocket.send_json({'type': 'error', 'content': error.message, **error.to_dict()})
-                    continue
 
             # 处理语音消息 (STT)
             if msg_type == "audio":
@@ -929,65 +773,17 @@ async def websocket_endpoint(websocket: WebSocket):
             # 处理图片
             if msg_type == "image":
                 try:
-                    image_data_str = message_data.get("content", "")
-                    mode = message_data.get("mode", "manual") # 'observer' or 'manual'
-                    mime_type = "image/jpeg"
-                    
-                    if "base64," in image_data_str:
-                        header, encoded = image_data_str.split("base64,", 1)
-                        if "data:" in header and ";" in header:
-                            mime_type = header.split("data:")[1].split(";")[0]
-                        image_bytes = base64.b64decode(encoded)
-                    else:
-                        image_bytes = base64.b64decode(image_data_str)
-                    
-                    # [Observer Mode Logic]
-                    if mode == "observer":
-                        observe_input = await _process_observer_payload(
-                            websocket,
-                            message_data,
-                            image_bytes,
-                            mime_type,
-                            change_detector,
-                            connection_cancel,
-                            observer_state,
-                        )
-                        if observe_input:
-                            async for chunk in stream_agent(agent, lambda: agent.chat(
-                                observe_input,
-                                allow_behavior_memory=True,
-                                allow_l0=True,
-                                event_sink=queue_trace_event,
-                                confirmation_owner=connection_id,
-                            ), connection_cancel):
-                                await flush_trace_events()
-                                await websocket.send_json({
-                                    "type": "chunk",
-                                    "content": chunk,
-                                    "is_final": False
-                                })
-                                await asyncio.sleep(0.01)
-                            await flush_trace_events()
-                            await websocket.send_json({
-                                "type": "done",
-                                "content": "",
-                                "is_final": True
-                            })
-                        continue
+                    image_bytes, mime_type = _decode_image_payload(message_data.get("content", ""))
+                    async for chunk in stream_agent(agent, lambda: agent.process_image(
+                        image_bytes, mime_type, allow_behavior_memory=allow_behavior_memory, allow_l0=allow_l0,
+                    ), connection_cancel):
+                        await websocket.send_json({
+                            "type": "chunk",
+                            "content": chunk,
+                            "is_final": False,
+                        })
+                        await asyncio.sleep(0.01)
 
-                            
-                    else:
-                        # 手动模式：总是回复
-                        full_response = ""
-                        async for chunk in stream_agent(agent, lambda: agent.process_image(image_bytes, mime_type, allow_behavior_memory=allow_behavior_memory, allow_l0=allow_l0), connection_cancel):
-                            full_response += chunk
-                            await websocket.send_json({
-                                "type": "chunk",
-                                "content": chunk,
-                                "is_final": False
-                            })
-                            await asyncio.sleep(0.01)
-                        
                     await websocket.send_json({
                         "type": "done",
                         "content": "",
@@ -1127,11 +923,11 @@ async def websocket_endpoint(websocket: WebSocket):
     except Exception as e:
         print(f"WebSocket error: {e}")
     finally:
-        observer_state.reset_context()
         connection_cancel.set()
         receiver.cancel()
         with suppress(asyncio.CancelledError):
             await receiver
+        await scoped_observation.close()
         if tts_task is not None and not tts_task.done():
             tts_task.cancel()
             with suppress(asyncio.CancelledError):

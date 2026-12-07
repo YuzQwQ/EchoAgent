@@ -32,8 +32,8 @@
 ## 🧩 核心能力
 
 - **多模态交互**：文本 / 图片 / 语音输入  
-- **观察模式（Observer）**：屏幕状态感知 + 变化检测 + 分级触发提醒  
-- **分层记忆系统**：L0 观察、L1 行为片段、L2 上下文事件  
+- **Windows 单窗观察**：在本机查看窗口清单，按窗口实例授权或禁止。确认后端和视觉服务后开始观察，可随时撤销。[使用说明](docs/desktop-observation.md)
+- **分层记忆系统**：读取已有 L0 观察记录、L1 行为片段及 L2 上下文事件。当前单窗观察的结果仅在本次观察中展示。
 - **工具调用能力**：时间、剪贴板、文件等系统工具  
 - **联网资料读取**：通过 Firecrawl 搜索公共网页，并按需读取单页 Markdown 作为回答来源
 - **流式回复与 TTS**：低延迟输出 + 语音播报  
@@ -55,6 +55,8 @@ Desktop UI (Electron / Browser)
         │ WebSocket / HTTP
         ▼
     FastAPI Server
+        │
+        ├─ ScopedObservation → VisionService
         │
         ├─ EchoAgent
         │   ├─ LLMService

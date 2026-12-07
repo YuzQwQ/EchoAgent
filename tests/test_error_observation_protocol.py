@@ -1,8 +1,6 @@
 """Actual local HTTP/WS transport with real Agent/service boundaries and fake providers."""
-import base64
 import json
 import threading
-import types
 import unittest
 import asyncio
 from unittest import mock
@@ -10,14 +8,11 @@ from unittest import mock
 import httpx
 from websockets.sync.client import connect
 import api_server
-from core.agent import EchoAgent
-from core.observer import ObserverState
 from core.service_errors import ServiceError
 from core.tools.base import ToolRegistry
 from tests import test_runtime_protocol as protocol
 from tests import test_service_failure_contract as services
 from tests import test_local_tools as local
-from tests import test_tool_confirmation as confirmations
 
 
 class ErrorObservationProtocolTests(unittest.TestCase):
@@ -32,11 +27,6 @@ class ErrorObservationProtocolTests(unittest.TestCase):
             if predicate(event):
                 return events
         self.fail('Expected terminal event not received')
-
-    def _observe(self, connection, source='same-source'):
-        connection.send(json.dumps({'type': 'image', 'mode': 'observer',
-            'content': base64.b64encode(services.png('black')).decode('ascii'),
-            'source_id': source, 'game_context': {'name': 'General'}}))
 
     def test_real_agent_partial_stream_errors_without_done_or_assistant_commit(self):
         model = services.llm()
@@ -117,61 +107,6 @@ class ErrorObservationProtocolTests(unittest.TestCase):
         self.assertEqual(40, sum(event['type'] == 'chunk' for event in events))
         self.assertEqual(1, sum(event.get('error_type') == 'audio_queue_full' for event in events))
         self.assertNotIn('error', [event['type'] for event in events])
-
-    def test_ws_first_frame_two_owners_reset_and_source_switch(self):
-        vision = mock.Mock()
-        count = [0]
-        def analyze(*args, **kwargs):
-            count[0] += 1
-            return json.dumps({'description': f'scene-{count[0]} API Key error 操作失败', 'category': 'NOTICE'})
-        vision.analyze_image.side_effect = analyze
-        self.agent.add_observation_to_context = mock.Mock()
-        with mock.patch.object(api_server, 'vision_service', vision):
-            with connect(self.url) as first, connect(self.url) as second:
-                for socket, source, expected in ((first, 'A', None), (second, 'A', None),
-                    (first, 'A', 'scene-1 API Key error 操作失败'), (first, 'B', None)):
-                    self._observe(socket, source)
-                    self._read_until(socket, lambda event: event.get('event') == 'observer_record')
-                    self.assertEqual(expected, vision.analyze_image.call_args.kwargs['previous_context'])
-                first.send(json.dumps({'type': 'observer_reset'}))
-                self._observe(first, 'B')
-                self._read_until(first, lambda event: event.get('event') == 'observer_record')
-                self.assertIsNone(vision.analyze_image.call_args.kwargs['previous_context'])
-            with connect(self.url) as replacement:
-                self._observe(replacement, 'B')
-                self._read_until(replacement, lambda event: event.get('event') == 'observer_record')
-                self.assertIsNone(vision.analyze_image.call_args.kwargs['previous_context'])
-        self.assertEqual(6, vision.analyze_image.call_count)
-
-    def test_reset_received_during_model_call_discards_late_observation(self):
-        vision = mock.Mock()
-        entered, release, reset_received = threading.Event(), threading.Event(), threading.Event()
-        original_reset = ObserverState.reset_context
-        def reset(state):
-            original_reset(state)
-            if entered.is_set():
-                reset_received.set()
-        def blocked(*args, **kwargs):
-            entered.set()
-            release.wait(2)
-            return '{"description":"obsolete","category":"NOTICE"}'
-        vision.analyze_image.side_effect = blocked
-        self.agent.add_observation_to_context = mock.Mock()
-        with mock.patch.object(api_server, 'vision_service', vision), mock.patch.object(ObserverState, 'reset_context', reset):
-            with connect(self.url) as connection:
-                try:
-                    self._observe(connection)
-                    self.assertTrue(entered.wait(1))
-                    self._observe(connection)  # This old-source frame is queued behind the blocked call.
-                    connection.send(json.dumps({'type': 'observer_reset'}))
-                    self.assertTrue(reset_received.wait(1), 'Reset was blocked behind model work')
-                finally:
-                    release.set()
-                connection.send(json.dumps({'type': 'tool_confirmation', 'approved': 'invalid'}))
-                events = self._read_until(connection, lambda event: event['type'] == 'tool_confirmation_error')
-                self.assertFalse(any(event.get('event') == 'observer_record' for event in events))
-        self.agent.add_observation_to_context.assert_not_called()
-        self.assertEqual(1, vision.analyze_image.call_count)
 
     def test_health_exposes_optional_degradation_without_new_observe_route(self):
         response = httpx.get(f'http://127.0.0.1:{self.port}/health', timeout=1)

@@ -108,26 +108,105 @@ describe("AgentClient credential-safe connections", () => {
     );
   });
 
-  it("sends source identity and an explicit observer reset", async () => {
+  it("sends only scoped v1 observation messages", async () => {
     fetchMock.mockResolvedValue(response("ticket_123"));
     await client.connect();
     const socket = SocketStub.instances[0];
     socket.readyState = 1;
     socket.onopen?.();
     const send = vi.spyOn(socket, "send");
-    client.sendObserverFrame(
-      "fixture",
-      "strong",
-      "General",
-      "window:fixture:epoch",
-    );
-    expect(JSON.parse(send.mock.calls[0][0])).toMatchObject({
-      source_id: "window:fixture:epoch",
+    const id = "92286c99-3cbe-42cc-88b9-86e1924c1882";
+    client.requestObserverCapabilities(id);
+    client.startObserver(id, "fixture-revision");
+    client.sendObserverFrame(id, "data:image/jpeg;base64,fixture");
+    client.stopObserver(id);
+    expect(client.connectedServerOrigin()).toBe("http://127.0.0.1:18000");
+    expect(send.mock.calls.map(([data]) => JSON.parse(data))).toEqual([
+      { type: "observer_capabilities", version: 1, request_id: id },
+      {
+        type: "observer_start",
+        version: 1,
+        session_id: id,
+        revision: "fixture-revision",
+      },
+      {
+        type: "observer_frame",
+        version: 1,
+        session_id: id,
+        content: "data:image/jpeg;base64,fixture",
+      },
+      { type: "observer_stop", version: 1, session_id: id },
+    ]);
+  });
+
+  it("keeps observer events off the chat/Trace bus and rejects unsafe capability addresses", async () => {
+    fetchMock.mockResolvedValue(response("ticket_123"));
+    await client.connect();
+    const socket = SocketStub.instances[0];
+    socket.readyState = 1;
+    socket.onopen?.();
+    const observer = vi.fn();
+    client.subscribeObserver(observer);
+    const id = "92286c99-3cbe-42cc-88b9-86e1924c1882";
+    const receive = (data: unknown) =>
+      socket.onmessage?.({ data: JSON.stringify(data) });
+    const capability = {
+      type: "observer_capabilities",
+      version: 1,
+      request_id: id,
+      available: true,
+      revision: "revision",
+      destination: "https://vision.example",
+    };
+    receive({
+      ...capability,
+      destination: "https://vision.example?token=private",
     });
-    client.resetObserver();
-    expect(JSON.parse(send.mock.calls[1][0])).toEqual({
-      type: "observer_reset",
+    receive({ ...capability, version: 2 });
+    receive(capability);
+    receive({
+      type: "observer_result",
+      version: 1,
+      session_id: id,
+      content: "local-only",
+      category: "NOTICE",
     });
+    receive({
+      type: "observer_error",
+      version: 1,
+      session_id: id,
+      error_type: "configuration_changed",
+      content: "provider detail",
+    });
+    expect(observer.mock.calls).toEqual([
+      [
+        {
+          type: "observer_capabilities",
+          requestId: id,
+          capabilities: {
+            available: true,
+            destination: "https://vision.example",
+            revision: "revision",
+          },
+        },
+      ],
+      [
+        {
+          type: "observer_result",
+          sessionId: id,
+          content: "local-only",
+          category: "NOTICE",
+        },
+      ],
+      [
+        {
+          type: "observer_error",
+          sessionId: id,
+          errorType: "configuration_changed",
+        },
+      ],
+    ]);
+    expect(events).toEqual([{ type: "connected" }]);
   });
 
   it("sends credentials only in ticket headers and opens a ticket-only WebSocket", async () => {

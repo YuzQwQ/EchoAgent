@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import {
   BrainCircuit,
   Clipboard,
+  Eye,
   Gamepad2,
   ListChecks,
   MessageSquareText,
@@ -20,6 +21,7 @@ import LearningReview from "./LearningReview.vue";
 import TaskPanel from "./TaskPanel.vue";
 import ToolActivity from "./ToolActivity.vue";
 import TracePanel from "./TracePanel.vue";
+import { desktop } from "../../services/electronBridge";
 import { useControlStore } from "../../stores/control";
 import { useRuntimeStore } from "../../stores/runtime";
 import { useSessionStore } from "../../stores/session";
@@ -70,6 +72,9 @@ async function copyTurn(): Promise<void> {
 }
 function openSettings(): void {
   window.dispatchEvent(new Event("echo-open-settings"));
+}
+function openWindowInventory(): void {
+  window.dispatchEvent(new Event("echo-select-capture-source"));
 }
 </script>
 
@@ -131,6 +136,13 @@ function openSettings(): void {
           </button>
         </nav>
         <div class="sidebar-footer">
+          <button
+            v-if="desktop.isElectron"
+            type="button"
+            @click="openWindowInventory"
+          >
+            <Eye :size="18" /><span>窗口清单</span>
+          </button>
           <button @click="openSettings">
             <Settings :size="18" /><span>设置</span>
           </button>

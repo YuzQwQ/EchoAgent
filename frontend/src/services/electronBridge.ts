@@ -8,6 +8,12 @@ export interface CaptureSource {
   id: string;
   name: string;
   kind: "window" | "screen";
+  status?:
+    "foreground" | "background" | "minimized" | "unavailable" | "unknown";
+  appName?: string;
+  instanceId?: string;
+  permission?: "unapproved" | "allowed" | "blocked";
+  observationSessionId?: string;
 }
 
 export interface EchoTraceApi {
@@ -26,7 +32,15 @@ export interface EchoDesktopApi {
   updateTraceWindow(payload: TraceWindowPayload): void;
   closeApp(): void;
   listCaptureSources(): Promise<CaptureSource[]>;
-  selectCaptureSource(id: string): Promise<CaptureSource | null>;
+  selectCaptureSource(
+    id: string,
+    instanceId: string,
+  ): Promise<CaptureSource | null>;
+  setCaptureSourceBlocked(
+    id: string,
+    instanceId: string,
+    blocked: boolean,
+  ): Promise<boolean>;
   revokeCaptureSource(): Promise<boolean>;
   onCaptureRevoked(listener: () => void): () => void;
   openMotionWindow(motions: Record<string, unknown[]>): void;
@@ -67,6 +81,9 @@ const browserFallback: EchoDesktopApi = {
   },
   async selectCaptureSource() {
     return null;
+  },
+  async setCaptureSourceBlocked() {
+    return false;
   },
   async revokeCaptureSource() {
     return true;

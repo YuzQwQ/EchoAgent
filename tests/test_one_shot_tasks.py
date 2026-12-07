@@ -3,6 +3,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from config import config
 from core.agent import EchoAgent
@@ -15,7 +16,6 @@ BACKGROUND_TOOLS = [
     "GetCurrentTime",
     "read_text_file",
     "read_clipboard",
-    "list_windows",
     "search_vault",
     "read_vault_page",
     "search_web",
@@ -98,17 +98,13 @@ class FakeTaskAgent:
 
 class AgentIsolationTests(unittest.TestCase):
     def test_background_registry_is_exact_and_read_only(self):
-        old_enabled = config.GOVERNED_LEARNING_ENABLED
-        config.GOVERNED_LEARNING_ENABLED = True
-        try:
+        with mock.patch.multiple(config, GOVERNED_LEARNING_ENABLED=True, LEGACY_DESKTOP_READ_TOOLS_ENABLED=False):
             agent = EchoAgent.__new__(EchoAgent)
             agent.runtime_mode = RuntimeMode.BACKGROUND
             agent.memory = InMemoryMemoryManager()
             agent.learning = None
             agent.tools = ToolRegistry()
             agent._register_core_tools()
-        finally:
-            config.GOVERNED_LEARNING_ENABLED = old_enabled
 
         names = [item["name"] for item in agent.tools.get_catalog()]
         self.assertEqual(BACKGROUND_TOOLS, names)

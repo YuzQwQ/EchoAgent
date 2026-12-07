@@ -17,6 +17,7 @@ import { useRuntimeStore } from "./stores/runtime";
 import { useSessionStore } from "./stores/session";
 import { useSettingsStore } from "./stores/settings";
 import { useTraceStore } from "./stores/trace";
+import type { ObservationNotice } from "./types/messages";
 
 const runtime = useRuntimeStore();
 const session = useSessionStore();
@@ -25,6 +26,8 @@ const trace = useTraceStore();
 const confirmation = useConfirmationStore();
 const control = useControlStore();
 const serviceWarning = ref<{ service?: string; message: string } | null>(null);
+const observationNotice = ref<ObservationNotice | null>(null);
+const observationInvalidation = ref<{ message: string } | null>(null);
 
 const client = new AgentClient({
   getServerAddress: () => settings.values.serverAddress,
@@ -37,13 +40,14 @@ const audioPlayer = new AudioPlayer();
 const voiceRecorder = new VoiceRecorder(client, () => runtime.ttsEnabled);
 const observer = new ScreenObserver(
   client,
-  () => (settings.values.observerMode === "terraria" ? "Terraria" : "General"),
   (source) => {
     runtime.observerActive = !!source;
     runtime.observerSource = source
       ? `${source.kind === "window" ? "窗口" : "显示器"}：${source.name}`
       : "";
   },
+  (notice) => (observationNotice.value = notice),
+  (message) => (observationInvalidation.value = { message }),
 );
 const unsubscribeCapture = desktop.onCaptureRevoked(() => observer.stop());
 
@@ -64,7 +68,7 @@ const unsubscribeAgent = client.subscribe((event) => {
       control.setConnected(true);
       break;
     case "disconnected":
-      observer.stop();
+      if (runtime.connected) observer.invalidateConnection();
       runtime.setConnected(false);
       control.setConnected(false);
       confirmation.clear();
@@ -189,7 +193,8 @@ const unsubscribeTraceClear = desktop.onTraceWindowClearRequest(() => {
 
 onMounted(() => void client.connect());
 const reconnect = () => {
-  observer.stop();
+  observer.invalidateConnection();
+  runtime.setConnected(false);
   void client.connect();
 };
 window.addEventListener("echo-settings-saved", reconnect);
@@ -200,9 +205,9 @@ onBeforeUnmount(() => {
   unsubscribeTraceReady();
   unsubscribeTraceClosed();
   unsubscribeTraceClear();
+  observer.dispose();
   client.disconnect();
   window.removeEventListener("echo-settings-saved", reconnect);
-  observer.stop();
   audioPlayer.reset();
 });
 </script>
@@ -221,7 +226,11 @@ onBeforeUnmount(() => {
       <span>{{ serviceWarning.message }}</span>
       <button type="button" @click="serviceWarning = null">知道了</button>
     </div>
-    <CaptureSourceDialog />
+    <CaptureSourceDialog
+      :observation-notice="observationNotice"
+      :observation-invalidation="observationInvalidation"
+      @dismiss-observation-notice="observationNotice = null"
+    />
     <ControlLeaseDialog />
     <ToolConfirmationDialog @resolve="resolveToolConfirmation" />
   </main>

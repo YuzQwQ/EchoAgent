@@ -1,6 +1,6 @@
 {
   "name": "echo-agent-root",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Echo Agent - Root Workspace",
   "private": true,
   "scripts": {

@@ -192,6 +192,28 @@ export interface ControlEvent {
   visualLearningEnabled?: boolean;
 }
 
+export type ObserverCapabilities =
+  | { available: true; destination: string; revision: string }
+  | { available: false; destination: null; revision: null };
+
+export type ObserverProtocolEvent =
+  | {
+      type: "observer_capabilities";
+      requestId: string;
+      capabilities: ObserverCapabilities;
+    }
+  | { type: "observer_started" | "observer_stopped"; sessionId: string }
+  | {
+      type: "observer_result";
+      sessionId: string;
+      content: string;
+      category: string;
+    }
+  | { type: "observer_error"; sessionId: string; errorType: string };
+
+export type ObservationNotice =
+  { type: "result"; content: string } | { type: "error"; content: string };
+
 export type AgentEvent =
   | { type: "connected" }
   | { type: "disconnected" }
